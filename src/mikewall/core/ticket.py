@@ -25,6 +25,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from mikewall.core.budget import Budget
+
 
 class TicketStatus(StrEnum):
     """Lifecycle states of a ticket.
@@ -36,7 +38,10 @@ class TicketStatus(StrEnum):
 
     A failed verification moves the ticket to ``REJECTED``, from which
     it can be sent back to ``READY`` for rework. Any non-terminal
-    state may be ``CANCELLED``.
+    state may be ``CANCELLED``. Crossing the declared budget moves
+    the ticket to the terminal ``BUDGET_EXCEEDED`` state: it is
+    never verified or released as done (see
+    :mod:`mikewall.core.budget`).
     """
 
     DRAFT = "draft"
@@ -47,6 +52,7 @@ class TicketStatus(StrEnum):
     VERIFYING = "verifying"
     DONE = "done"
     REJECTED = "rejected"
+    BUDGET_EXCEEDED = "budget_exceeded"
     CANCELLED = "cancelled"
 
 
@@ -55,14 +61,26 @@ class TicketStatus(StrEnum):
 _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
     TicketStatus.DRAFT: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
     TicketStatus.READY: frozenset({TicketStatus.DISPATCHED, TicketStatus.CANCELLED}),
-    TicketStatus.DISPATCHED: frozenset({TicketStatus.RUNNING, TicketStatus.CANCELLED}),
-    TicketStatus.RUNNING: frozenset({TicketStatus.SUBMITTED, TicketStatus.CANCELLED}),
-    TicketStatus.SUBMITTED: frozenset({TicketStatus.VERIFYING, TicketStatus.CANCELLED}),
+    TicketStatus.DISPATCHED: frozenset(
+        {TicketStatus.RUNNING, TicketStatus.BUDGET_EXCEEDED, TicketStatus.CANCELLED}
+    ),
+    TicketStatus.RUNNING: frozenset(
+        {TicketStatus.SUBMITTED, TicketStatus.BUDGET_EXCEEDED, TicketStatus.CANCELLED}
+    ),
+    TicketStatus.SUBMITTED: frozenset(
+        {TicketStatus.VERIFYING, TicketStatus.BUDGET_EXCEEDED, TicketStatus.CANCELLED}
+    ),
     TicketStatus.VERIFYING: frozenset(
-        {TicketStatus.DONE, TicketStatus.REJECTED, TicketStatus.CANCELLED}
+        {
+            TicketStatus.DONE,
+            TicketStatus.REJECTED,
+            TicketStatus.BUDGET_EXCEEDED,
+            TicketStatus.CANCELLED,
+        }
     ),
     TicketStatus.REJECTED: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
     TicketStatus.DONE: frozenset(),
+    TicketStatus.BUDGET_EXCEEDED: frozenset(),
     TicketStatus.CANCELLED: frozenset(),
 }
 
@@ -99,7 +117,7 @@ class AcceptanceCriterion:
     - ``check_type`` + ``params``: a structured executable check
       run by :mod:`mikewall.core.checks` (``file_exists``,
       ``file_hash``, ``json_schema``, ``numeric_assert``,
-      ``csv_assert``).
+      ``csv_assert``, ``command_exit``, ``pytest_run``).
 
     Criteria without a machine check are still recorded, but the
     rule-based verifier fails closed on them — an unchecked
@@ -190,6 +208,16 @@ class Ticket:
     goal: str
     acceptance_criteria: list[AcceptanceCriterion]
     constraints: list[str] = field(default_factory=list)
+    budget: Budget | None = None
+    # Checklist version. An upheld appeal revises the acceptance
+    # criteria and bumps this instead of silently rewriting history;
+    # the event log keeps every version's freeze hash.
+    version: int = 1
+    # Set by the coordinator when the checklist is frozen at plan
+    # time. run_ticket refuses to dispatch if the checklist no
+    # longer hashes to this value: frozen means frozen, not just
+    # recorded. (An upheld appeal will re-freeze at a new version.)
+    frozen_checklist_hash: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: TicketStatus = TicketStatus.DRAFT
     result: TicketResult | None = None
@@ -204,6 +232,10 @@ class Ticket:
             raise ValueError(
                 "ticket must carry at least one acceptance criterion: no checklist, no dispatch"
             )
+        if self.budget is not None and not isinstance(self.budget, Budget):
+            raise TypeError("ticket budget must be a Budget or None")
+        if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
+            raise ValueError("ticket version must be a positive integer")
 
     def transition(self, to_status: TicketStatus, note: str = "") -> None:
         """Move the ticket to ``to_status``, recording the change.
@@ -258,5 +290,15 @@ class Ticket:
             "goal": self.goal,
             "acceptance_criteria": [c.public_dict() for c in self.public_criteria],
             "constraints": list(self.constraints),
+            "budget": (
+                {
+                    "max_steps": self.budget.max_steps,
+                    "max_tokens": self.budget.max_tokens,
+                    "max_seconds": self.budget.max_seconds,
+                }
+                if self.budget is not None
+                else None
+            ),
+            "version": self.version,
             "status": self.status.value,
         }

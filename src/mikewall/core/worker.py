@@ -13,12 +13,21 @@ step budget runs out. Design choices worth noting:
   self-correct within the same ticket.
 - The loop is bounded (``max_steps``) and every step is recorded in
   the result, which is what makes runs auditable after the fact.
+- If the ticket declares a :class:`~mikewall.core.budget.Budget`,
+  steps/tokens/elapsed time are metered at every LLM-call
+  boundary. Crossing any limit trips the circuit breaker: the
+  ticket ends in the terminal ``BUDGET_EXCEEDED`` state and is
+  never submitted for verification — a final answer produced by
+  the very call that busts the budget does not count.
 """
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from mikewall.core.budget import BudgetMeter, BudgetStatus
 from mikewall.core.llm import LLMClient, Message, Usage
 from mikewall.core.ticket import Ticket, TicketResult, TicketStatus
 from mikewall.tools.base import ToolError, ToolRegistry
@@ -72,6 +81,7 @@ class WorkerRun:
     result: TicketResult
     trace: list[StepRecord] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
+    budget_status: BudgetStatus | None = None
 
 
 class Worker:
@@ -82,12 +92,14 @@ class Worker:
         llm: LLMClient,
         tools: ToolRegistry | None = None,
         max_steps: int = 8,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
         self.llm = llm
         self.tools = tools or ToolRegistry()
         self.max_steps = max_steps
+        self._clock = clock
 
     def run(self, ticket: Ticket) -> WorkerRun:
         """Execute ``ticket`` (expected DISPATCHED) through to SUBMITTED."""
@@ -99,11 +111,58 @@ class Worker:
         trace: list[StepRecord] = []
         tool_calls_made: list[str] = []
         prompt_tokens = completion_tokens = 0
+        meter = (
+            BudgetMeter(ticket.budget, clock=self._clock) if ticket.budget is not None else None
+        )
+
+        def budget_tripped(step: int) -> WorkerRun | None:
+            """End the run as BUDGET_EXCEEDED if the meter has tripped."""
+            if meter is None:
+                return None
+            status = meter.status()
+            if status.ok:
+                return None
+            result = TicketResult(
+                output="",
+                succeeded=False,
+                error=f"budget exceeded: {status.exceeded_reason}",
+                steps=step,
+                tool_calls=tool_calls_made,
+            )
+            ticket.result = result
+            ticket.transition(
+                TicketStatus.BUDGET_EXCEEDED,
+                note=status.exceeded_reason or "budget exceeded",
+            )
+            return WorkerRun(
+                result=result,
+                trace=trace,
+                usage=Usage(prompt_tokens, completion_tokens),
+                budget_status=status,
+            )
 
         for step in range(1, self.max_steps + 1):
+            # Wall-clock limit can trip between calls (slow tools).
+            tripped = budget_tripped(step - 1)
+            if tripped is not None:
+                return tripped
             response = self.llm.complete(messages, tools=self.tools.schemas())
             prompt_tokens += response.usage.prompt_tokens
             completion_tokens += response.usage.completion_tokens
+            if meter is not None:
+                # A provider reporting negative usage is broken;
+                # clamp to zero rather than crashing the run (the
+                # step charge still bounds the loop).
+                meter.charge(
+                    steps=1,
+                    tokens=max(0, response.usage.prompt_tokens)
+                    + max(0, response.usage.completion_tokens),
+                )
+                # Checked before the answer is accepted: the call
+                # that busts the budget does not get to deliver.
+                tripped = budget_tripped(step)
+                if tripped is not None:
+                    return tripped
 
             if not response.tool_calls:
                 trace.append(StepRecord(kind="final", detail=response.content))
@@ -119,6 +178,7 @@ class Worker:
                     result=result,
                     trace=trace,
                     usage=Usage(prompt_tokens, completion_tokens),
+                    budget_status=meter.status() if meter is not None else None,
                 )
 
             messages.append(
@@ -141,6 +201,13 @@ class Worker:
                     )
                 )
 
+        # The budget may have tripped during the final tool call
+        # (e.g. wall-clock) with no loop iteration left to notice:
+        # check once more before submitting, so an over-budget
+        # ticket is never sent to verification.
+        tripped = budget_tripped(self.max_steps)
+        if tripped is not None:
+            return tripped
         result = TicketResult(
             output="",
             succeeded=False,
@@ -154,4 +221,5 @@ class Worker:
             result=result,
             trace=trace,
             usage=Usage(prompt_tokens, completion_tokens),
+            budget_status=meter.status() if meter is not None else None,
         )

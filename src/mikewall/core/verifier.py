@@ -24,6 +24,7 @@ for audit once the ticket is closed.
 from __future__ import annotations
 
 import hashlib
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -40,14 +41,20 @@ class CriterionVerdict:
     at all (``UNVERIFIABLE``) — which the report treats as *not
     passed*. Fail closed: unverified must never look like verified.
 
-    ``evidence_hash`` fingerprints ``check id + status + evidence``
-    so a sealed verdict can be matched against the audit record
-    later without revealing hidden expectations up front.
+    ``evidence_hash`` fingerprints ``salt + check id + status +
+    evidence`` so a sealed verdict can be matched against the audit
+    record later without revealing hidden expectations up front.
+    The salt is random per verdict and never written to the event
+    log: an unsalted hash of low-entropy evidence (a ``contains``
+    value, a number) could be dictionary-attacked offline from the
+    log alone. The operator reveals the salt with the audit
+    summary when unsealing.
     """
 
     criterion: AcceptanceCriterion
     status: CheckStatus
     evidence: str
+    salt: str = ""
 
     @property
     def passed(self) -> bool | None:
@@ -63,7 +70,7 @@ class CriterionVerdict:
 
     @property
     def evidence_hash(self) -> str:
-        payload = f"{self.check_id}|{self.status.value}|{self.evidence}"
+        payload = f"{self.salt}|{self.check_id}|{self.status.value}|{self.evidence}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -122,7 +129,7 @@ class VerificationReport:
             lines.append(
                 f"[{verdict.status.value.upper()}] ({visibility}) "
                 f"check {verdict.check_id} "
-                f"evidence sha256:{verdict.evidence_hash} — "
+                f"evidence sha256:{verdict.evidence_hash} salt:{verdict.salt or '-'} — "
                 f"{verdict.criterion.description}: {verdict.evidence}"
             )
         return "\n".join(lines)
@@ -159,7 +166,12 @@ class RuleBasedVerifier:
         for criterion in ticket.acceptance_criteria:
             if result is None:
                 verdicts.append(
-                    CriterionVerdict(criterion, CheckStatus.FAIL, "ticket has no submitted result")
+                    CriterionVerdict(
+                        criterion,
+                        CheckStatus.FAIL,
+                        "ticket has no submitted result",
+                        salt=secrets.token_hex(16),
+                    )
                 )
             elif not result.succeeded:
                 verdicts.append(
@@ -167,9 +179,17 @@ class RuleBasedVerifier:
                         criterion,
                         CheckStatus.FAIL,
                         f"worker failed: {result.error or 'unknown error'}",
+                        salt=secrets.token_hex(16),
                     )
                 )
             else:
                 outcome = run_check(criterion, self.workspace_root, result.output)
-                verdicts.append(CriterionVerdict(criterion, outcome.status, outcome.evidence))
+                verdicts.append(
+                    CriterionVerdict(
+                        criterion,
+                        outcome.status,
+                        outcome.evidence,
+                        salt=secrets.token_hex(16),
+                    )
+                )
         return VerificationReport(verdicts=verdicts)

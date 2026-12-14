@@ -1,0 +1,353 @@
+"""Append-only event log: the ticket lifecycle's evidence chain.
+
+Every lifecycle fact — ticket created, checklist frozen, status
+changed, verdict recorded, budget tripped, appeal filed — is
+appended as an immutable event. Events are hash-chained (each
+event's hash covers the previous event's hash), so rewriting an
+event in place or dropping one from the middle breaks the chain
+and is detectable on replay. Two attacks a bare hash chain cannot
+detect, stated plainly: truncating the *tail* of the log, and
+rewriting the whole chain with recomputed hashes. Both are only
+caught against an external anchor — record :attr:`EventLog.head_hash`
+somewhere the log writer cannot rewrite (an experiment manifest,
+a commit, a message to the operator) and compare on replay.
+
+The log is the audit trail and the experiment data source: a
+ticket's state can be reconstructed by replaying its events.
+
+Sealing rule: while a ticket is in flight, events never carry
+hidden-criteria content. The freeze event records only the
+checklist hash (which covers hidden items without revealing
+them) and the public count; verdict events record per-item
+status for public checks, evidence hashes for all checks, and
+only the *count* of hidden checks not passed. Unsealing the full
+record after the ticket closes is the audit report's job
+(:meth:`mikewall.core.verifier.VerificationReport.audit_summary`),
+not the log's.
+
+Storage: in-memory by default; pass a path for SQLite persistence
+(standard library only). The SQLite table is append-only in fact,
+not just by convention — UPDATE and DELETE triggers abort.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from mikewall.core.ticket import Ticket, TicketStatus
+
+GENESIS_HASH = "0" * 64
+
+
+class EventType(StrEnum):
+    """Lifecycle event kinds. Appeal/approval kinds are reserved
+    now so the log format does not change when those channels land."""
+
+    TICKET_CREATED = "ticket_created"
+    CHECKLIST_FROZEN = "checklist_frozen"
+    STATUS_CHANGED = "status_changed"
+    WORKER_SUBMITTED = "worker_submitted"
+    VERDICT_RECORDED = "verdict_recorded"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    RUN_FAILED = "run_failed"  # worker/verifier crashed; ticket cancelled
+    APPEAL_FILED = "appeal_filed"  # reserved: appeal channel
+    APPEAL_RESOLVED = "appeal_resolved"  # reserved: appeal channel
+    APPROVAL_REQUESTED = "approval_requested"  # reserved: approval gate
+    APPROVAL_DECIDED = "approval_decided"  # reserved: approval gate
+
+
+class EventLogError(RuntimeError):
+    """Raised when the log's hash chain or sequence is broken."""
+
+
+def _canonical(payload: Any) -> str:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
+def _event_hash(prev_hash: str, ticket_id: str, type_: str, at: str, payload: dict) -> str:
+    body = _canonical(
+        {"ticket_id": ticket_id, "type": type_, "at": at, "payload": payload}
+    )
+    return hashlib.sha256(f"{prev_hash}|{body}".encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class TicketEvent:
+    """One immutable lifecycle fact."""
+
+    seq: int
+    ticket_id: str
+    type: EventType
+    at: datetime
+    payload: dict[str, Any]
+    prev_hash: str
+    hash: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "ticket_id": self.ticket_id,
+            "type": self.type.value,
+            "at": self.at.isoformat(),
+            "payload": self.payload,
+            "prev_hash": self.prev_hash,
+            "hash": self.hash,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TicketEvent:
+        return cls(
+            seq=int(data["seq"]),
+            ticket_id=str(data["ticket_id"]),
+            type=EventType(data["type"]),
+            at=datetime.fromisoformat(data["at"]),
+            payload=dict(data["payload"]),
+            prev_hash=str(data["prev_hash"]),
+            hash=str(data["hash"]),
+        )
+
+    def recompute_hash(self) -> str:
+        return _event_hash(
+            self.prev_hash, self.ticket_id, self.type.value, self.at.isoformat(), self.payload
+        )
+
+
+def checklist_hash(ticket: Ticket) -> str:
+    """Fingerprint the full checklist, hidden items included.
+
+    The hash proves *which* checklist judged the ticket without
+    revealing hidden expectations: after the ticket closes, anyone
+    holding the checklist can recompute it and match the freeze
+    event recorded before work started.
+    """
+    items = [
+        {
+            "id": criterion.id,
+            "description": criterion.description,
+            "contains": criterion.contains,
+            "check_type": criterion.check_type,
+            "params": dict(criterion.params) if criterion.params is not None else None,
+            "visibility": criterion.visibility.value,
+        }
+        for criterion in ticket.acceptance_criteria
+    ]
+    return hashlib.sha256(_canonical(items).encode()).hexdigest()
+
+
+class EventLog:
+    """Append-only, hash-chained log of ticket lifecycle events."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self._events: list[TicketEvent] = []
+        self._closed = False
+        self._connection: sqlite3.Connection | None = None
+        if path is not None:
+            self._connection = sqlite3.connect(str(path))
+            self._connection.execute(
+                "CREATE TABLE IF NOT EXISTS events ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "ticket_id TEXT NOT NULL, type TEXT NOT NULL, at TEXT NOT NULL, "
+                "payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL)"
+            )
+            # Append-only in fact: rewriting history aborts.
+            self._connection.execute(
+                "CREATE TRIGGER IF NOT EXISTS events_no_update "
+                "BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END"
+            )
+            self._connection.execute(
+                "CREATE TRIGGER IF NOT EXISTS events_no_delete "
+                "BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END"
+            )
+            self._connection.commit()
+            rows = self._connection.execute(
+                "SELECT seq, ticket_id, type, at, payload, prev_hash, hash "
+                "FROM events ORDER BY seq"
+            ).fetchall()
+            self._events = [
+                TicketEvent(
+                    seq=row[0],
+                    ticket_id=row[1],
+                    type=EventType(row[2]),
+                    at=datetime.fromisoformat(row[3]),
+                    payload=json.loads(row[4]),
+                    prev_hash=row[5],
+                    hash=row[6],
+                )
+                for row in rows
+            ]
+            self.verify_chain()
+
+    def append(
+        self,
+        ticket_id: str,
+        type_: EventType,
+        payload: dict[str, Any] | None = None,
+        *,
+        at: datetime | None = None,
+    ) -> TicketEvent:
+        """Append one event and return it. Payload must be JSON data."""
+        if self._closed:
+            raise EventLogError("event log is closed; refusing to append to memory only")
+        # Deep-copy: later mutation of the caller's dict must not
+        # rewrite recorded history.
+        payload = copy.deepcopy(dict(payload or {}))
+        try:
+            _canonical(payload)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"event payload must be JSON-serializable: {exc}") from exc
+        moment = at or datetime.now(UTC)
+        prev_hash = self._events[-1].hash if self._events else GENESIS_HASH
+        digest = _event_hash(prev_hash, ticket_id, type_.value, moment.isoformat(), payload)
+        if self._connection is not None:
+            # Single-writer guard: if another EventLog instance (or
+            # process) appended since we loaded, our prev_hash is
+            # stale and appending would fork the chain. Detect and
+            # refuse instead of forking silently.
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT hash FROM events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            stored_head = row[0] if row else GENESIS_HASH
+            if stored_head != prev_hash:
+                self._connection.execute("ROLLBACK")
+                raise EventLogError(
+                    "event log was appended by another writer; reopen before appending"
+                )
+            cursor = self._connection.execute(
+                "INSERT INTO events (ticket_id, type, at, payload, prev_hash, hash) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    ticket_id,
+                    type_.value,
+                    moment.isoformat(),
+                    _canonical(payload),
+                    prev_hash,
+                    digest,
+                ),
+            )
+            self._connection.commit()
+            seq = int(cursor.lastrowid or 0)
+        else:
+            seq = len(self._events) + 1
+        event = TicketEvent(
+            seq=seq,
+            ticket_id=ticket_id,
+            type=type_,
+            at=moment,
+            payload=payload,
+            prev_hash=prev_hash,
+            hash=digest,
+        )
+        self._events.append(event)
+        return event
+
+    @property
+    def head_hash(self) -> str:
+        """Hash of the latest event (genesis hash when empty).
+
+        Anchor this outside the log to make tail truncation and
+        whole-chain rewrites detectable.
+        """
+        return self._events[-1].hash if self._events else GENESIS_HASH
+
+    def events(self, ticket_id: str | None = None) -> list[TicketEvent]:
+        """All events in order, optionally filtered to one ticket."""
+        if ticket_id is None:
+            return list(self._events)
+        return [event for event in self._events if event.ticket_id == ticket_id]
+
+    def verify_chain(self) -> None:
+        """Raise :class:`EventLogError` if history was rewritten.
+
+        Checks sequence continuity, prev-hash linkage, and that
+        every stored hash recomputes from its contents.
+        """
+        prev_hash = GENESIS_HASH
+        for expected_seq, event in enumerate(self._events, start=1):
+            if event.seq != expected_seq:
+                raise EventLogError(f"event sequence gap: expected {expected_seq}, got {event.seq}")
+            if event.prev_hash != prev_hash:
+                raise EventLogError(f"event {event.seq}: prev_hash does not link to previous event")
+            if event.recompute_hash() != event.hash:
+                raise EventLogError(f"event {event.seq}: hash does not match contents (tampered?)")
+            prev_hash = event.hash
+
+    def dump_jsonl(self, path: str | Path) -> None:
+        """Write the log as JSON lines (one event per line)."""
+        lines = [_canonical(event.to_dict()) for event in self._events]
+        Path(path).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    @classmethod
+    def load_jsonl(cls, path: str | Path) -> EventLog:
+        """Load a JSON-lines log, verifying the chain before trusting it."""
+        log = cls()
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                log._events.append(TicketEvent.from_dict(json.loads(line)))
+        log.verify_chain()
+        return log
+
+    def close(self) -> None:
+        self._closed = True
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+
+@dataclass
+class ReplayState:
+    """Ticket state reconstructed from its events alone."""
+
+    ticket_id: str
+    status: TicketStatus | None = None
+    version: int | None = None
+    checklist_hash: str | None = None
+    verdict_passed: bool | None = None
+    hidden_not_passed: int | None = None
+    budget_exceeded_reason: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    event_count: int = 0
+    last_seq: int = 0
+
+
+def replay(events: list[TicketEvent], ticket_id: str) -> ReplayState:
+    """Reconstruct one ticket's state by replaying its events.
+
+    ``events`` is the full log in sequence order (the chain is
+    verified over all of it, so a tampered log fails replay even
+    if the tampering touched another ticket).
+    """
+    probe = EventLog()
+    probe._events = list(events)
+    probe.verify_chain()
+    state = ReplayState(ticket_id=ticket_id)
+    for event in events:
+        if event.ticket_id != ticket_id:
+            continue
+        state.event_count += 1
+        state.last_seq = event.seq
+        payload = event.payload
+        if event.type is EventType.CHECKLIST_FROZEN:
+            state.version = payload.get("version")
+            state.checklist_hash = payload.get("checklist_hash")
+        elif event.type is EventType.STATUS_CHANGED:
+            state.status = TicketStatus(payload["to"])
+        elif event.type is EventType.VERDICT_RECORDED:
+            state.verdict_passed = payload.get("passed")
+            state.hidden_not_passed = payload.get("hidden_not_passed")
+        elif event.type is EventType.BUDGET_EXCEEDED:
+            state.budget_exceeded_reason = payload.get("reason")
+            state.usage = dict(payload.get("usage") or {})
+        elif event.type is EventType.WORKER_SUBMITTED or event.type is EventType.RUN_FAILED:
+            state.usage = dict(payload.get("usage") or state.usage)
+    return state

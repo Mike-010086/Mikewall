@@ -12,7 +12,10 @@ Quick start::
     ...
 """
 
+from mikewall.core.budget import Budget, BudgetMeter, BudgetStatus
+from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.coordinator import SimpleCoordinator, TicketOutcome
+from mikewall.core.events import EventLog, EventType, replay
 from mikewall.core.ticket import (
     AcceptanceCriterion,
     InvalidTransitionError,
@@ -27,6 +30,12 @@ __version__ = "0.1.0"
 
 __all__ = [
     "AcceptanceCriterion",
+    "Budget",
+    "BudgetMeter",
+    "BudgetStatus",
+    "CheckStatus",
+    "EventLog",
+    "EventType",
     "InvalidTransitionError",
     "RuleBasedVerifier",
     "SimpleCoordinator",
@@ -37,4 +46,6 @@ __all__ = [
     "VerificationReport",
     "Worker",
     "__version__",
+    "replay",
+    "run_check",
 ]

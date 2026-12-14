@@ -30,6 +30,45 @@ Supported check types (v1):
   rows, header excluded), ``aggregates`` (list of
   ``{column, agg, op, expected, tolerance?}`` with agg in
   ``min max mean sum count``; ``count`` counts non-empty cells).
+- ``command_exit``  params: ``command`` (argv list, no shell),
+  optional ``expected_exit`` (default 0), ``timeout_seconds``
+  (default 60). Runs in the workspace root.
+- ``pytest_run``    params: ``path`` (inside the workspace root),
+  optional ``timeout_seconds`` (default 120). Passes when
+  ``python -m pytest -q <path>`` exits 0.
+
+Command checks fail closed like everything else: a command that
+cannot start (missing executable, permission error) or does not
+finish within its timeout is ``UNVERIFIABLE`` — not a pass, with
+the reason recorded. A command that runs and exits with the wrong
+code is ``FAIL``. Evidence carries the exit code and a truncated
+tail of stdout/stderr.
+
+Flaky semantics: a ``command_exit``/``pytest_run`` check that
+``FAIL``\ s is rerun once. A consistent second failure is a true
+``FAIL``. Inconsistent results (fail then pass, or fail then
+unverifiable) mark the check ``flaky_suspected`` and return
+``UNVERIFIABLE``: an unstable check must neither pass the ticket
+nor convict the work, so it fails closed until the appeal channel
+adjudicates it. The rerun doubles the cost of genuinely failing
+command checks; that cost is part of the ticket's budget story,
+not hidden.
+
+Trust boundary, stated plainly: the checklist is operator-authored
+and command checks execute with the verifier's own permissions in
+the workspace root (argv form, never a shell string, stdin closed,
+output capped). This is not a sandbox: the command inherits the
+verifier's environment, so run the verifier with a clean one, and
+a command can still spawn detached children that outlive a timeout
+kill. ``pytest_run`` is isolated from workspace configuration —
+ancestor ``conftest.py`` files are cut off (``--confcutdir``),
+``addopts``/``pythonpath`` ini settings and ``PYTEST_ADDOPTS`` are
+neutralized, and plugin autoload is disabled — because a worker
+who can write the workspace root could otherwise fake a pass
+without touching the tests. What isolation cannot fix: a test
+path (or a ``conftest.py`` inside it) that the worker can rewrite
+is gameable. Put the tests that matter outside the worker's
+writable tree.
 
 The legacy ``contains`` criterion is executed as ``output_contains``;
 a criterion with no machine check at all is ``UNVERIFIABLE``.
@@ -67,7 +106,13 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -76,7 +121,26 @@ from typing import Any
 from mikewall.core.ticket import AcceptanceCriterion
 
 #: Check types this executor can run. Anything else is UNVERIFIABLE.
-CHECK_TYPES = frozenset({"file_exists", "file_hash", "json_schema", "numeric_assert", "csv_assert"})
+CHECK_TYPES = frozenset(
+    {
+        "file_exists",
+        "file_hash",
+        "json_schema",
+        "numeric_assert",
+        "csv_assert",
+        "command_exit",
+        "pytest_run",
+    }
+)
+
+#: Check types whose FAIL is rerun once to detect flakiness.
+_COMMAND_CHECK_TYPES = frozenset({"command_exit", "pytest_run"})
+
+_MAX_TIMEOUT_SECONDS = 3600
+_EVIDENCE_OUTPUT_LIMIT = 500
+# Hard cap on captured command output; beyond this the check is
+# UNVERIFIABLE rather than buffering unbounded output in memory.
+_MAX_OUTPUT_BYTES = 5_000_000
 
 _NUMERIC_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge", "approx", "between"})
 _AGGREGATES = frozenset({"min", "max", "mean", "sum", "count"})
@@ -91,6 +155,8 @@ _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
     "csv_assert": frozenset(
         {"path", "columns", "required_columns", "min_rows", "max_rows", "aggregates"}
     ),
+    "command_exit": frozenset({"command", "expected_exit", "timeout_seconds"}),
+    "pytest_run": frozenset({"path", "timeout_seconds"}),
 }
 _AGGREGATE_KEYS = frozenset({"column", "agg", "op", "expected", "tolerance"})
 
@@ -394,12 +460,192 @@ def _check_csv_assert(params: dict[str, Any], root: Path) -> CheckResult:
     return _pass(f"{rel}: {len(data_rows)} data rows, all assertions hold")
 
 
+def _truncate_output(text: str, limit: int = _EVIDENCE_OUTPUT_LIMIT) -> str:
+    """Keep the tail of command output (errors live at the end)."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return f"...[truncated {len(text) - limit} chars]..." + text[-limit:]
+
+
+def _timeout_param(params: dict[str, Any], default: float) -> float:
+    timeout = params.get("timeout_seconds", default)
+    if (
+        not _is_number(timeout)
+        or not math.isfinite(timeout)
+        or timeout <= 0
+        or timeout > _MAX_TIMEOUT_SECONDS
+    ):
+        raise _ParamError(
+            f"param 'timeout_seconds' must be a number in (0, {_MAX_TIMEOUT_SECONDS}]"
+        )
+    return float(timeout)
+
+
+class _OutputLimitError(RuntimeError):
+    """Command produced more output than the capture cap allows."""
+
+
+def _run_argv(
+    argv: list[str],
+    cwd: Path,
+    timeout: float,
+    env: dict[str, str] | None = None,
+) -> tuple[int | None, str, str, bool]:
+    """Run argv without a shell; return (exit, stdout, stderr, timed_out).
+
+    Raises OSError when the command cannot start at all, and
+    _OutputLimitError when it floods past the output cap. Stdin is
+    closed. Output goes to temp files (polled for size) instead of
+    pipes buffered in memory. On timeout or output flood the whole
+    process group is killed; a child that detached into its own
+    session can still outlive the kill — this is not a sandbox.
+    """
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_file,
+            stderr=err_file,
+            env=env,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        flooded = False
+        while True:
+            try:
+                process.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                if (
+                    os.fstat(out_file.fileno()).st_size > _MAX_OUTPUT_BYTES
+                    or os.fstat(err_file.fileno()).st_size > _MAX_OUTPUT_BYTES
+                ):
+                    flooded = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    process.kill()
+                process.wait()
+                break
+        if flooded:
+            raise _OutputLimitError(
+                f"output exceeded {_MAX_OUTPUT_BYTES} bytes; check aborted"
+            )
+        out_file.seek(0)
+        err_file.seek(0)
+        stdout = out_file.read(_MAX_OUTPUT_BYTES).decode("utf-8", errors="replace")
+        stderr = err_file.read(_MAX_OUTPUT_BYTES).decode("utf-8", errors="replace")
+        return (None if timed_out else process.returncode), stdout, stderr, timed_out
+
+
+def _output_evidence(stdout: str, stderr: str) -> str:
+    parts = []
+    if stdout.strip():
+        parts.append(f"stdout: {_truncate_output(stdout)}")
+    if stderr.strip():
+        parts.append(f"stderr: {_truncate_output(stderr)}")
+    return "; ".join(parts) if parts else "no output"
+
+
+def _check_command_exit(params: dict[str, Any], root: Path) -> CheckResult:
+    command = _require(params, "command")
+    if (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(part, str) and part for part in command)
+    ):
+        raise _ParamError("param 'command' must be a non-empty argv list of strings")
+    expected_exit = params.get("expected_exit", 0)
+    if not isinstance(expected_exit, int) or isinstance(expected_exit, bool):
+        raise _ParamError("param 'expected_exit' must be an integer")
+    timeout = _timeout_param(params, default=60)
+    root_resolved = root.resolve()
+    try:
+        exit_code, stdout, stderr, timed_out = _run_argv(command, root_resolved, timeout)
+    except _OutputLimitError as exc:
+        return _unverifiable(f"command {command!r}: {exc}")
+    except OSError as exc:
+        return _unverifiable(f"command {command!r} cannot run: {exc}")
+    if timed_out:
+        return _unverifiable(
+            f"command {command!r} timed out after {timeout}s; "
+            f"{_output_evidence(stdout, stderr)}"
+        )
+    evidence = (
+        f"command {command!r} exited {exit_code} (expected {expected_exit}); "
+        f"{_output_evidence(stdout, stderr)}"
+    )
+    if exit_code == expected_exit:
+        return _pass(evidence)
+    return _fail(evidence)
+
+
+def _check_pytest_run(params: dict[str, Any], root: Path) -> CheckResult:
+    path = _resolve_path(params, root)
+    timeout = _timeout_param(params, default=120)
+    root_resolved = root.resolve()
+    rel = path.relative_to(root_resolved)
+    if not path.exists():
+        return _unverifiable(f"{rel} is missing; cannot run pytest on it")
+    # Isolate from workspace configuration a worker could plant:
+    # ancestor conftest.py files are cut off at the test path,
+    # ini addopts/pythonpath are overridden empty, plugin autoload
+    # and PYTEST_ADDOPTS are disabled. A conftest.py *inside* the
+    # test path still loads — that path must not be worker-writable.
+    confcutdir = rel if path.is_dir() else rel.parent
+    argv = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        f"--confcutdir={confcutdir}",
+        "-o",
+        "addopts=",
+        "-o",
+        "pythonpath=",
+        str(rel),
+    ]
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    try:
+        exit_code, stdout, stderr, timed_out = _run_argv(argv, root_resolved, timeout, env=env)
+    except _OutputLimitError as exc:
+        return _unverifiable(f"pytest on {rel}: {exc}")
+    except OSError as exc:
+        return _unverifiable(f"pytest on {rel} cannot run: {exc}")
+    if timed_out:
+        return _unverifiable(
+            f"pytest on {rel} timed out after {timeout}s; "
+            f"{_output_evidence(stdout, stderr)}"
+        )
+    if "No module named pytest" in stderr:
+        return _unverifiable("pytest is not installed in the verifier environment")
+    evidence = (
+        f"pytest on {rel} exited {exit_code}; {_output_evidence(stdout, stderr)}"
+    )
+    if exit_code == 0:
+        return _pass(evidence)
+    return _fail(evidence)
+
+
+
 _DISPATCH = {
     "file_exists": _check_file_exists,
     "file_hash": _check_file_hash,
     "json_schema": _check_json_schema,
     "numeric_assert": _check_numeric_assert,
     "csv_assert": _check_csv_assert,
+    "command_exit": _check_command_exit,
+    "pytest_run": _check_pytest_run,
 }
 
 
@@ -424,7 +670,20 @@ def run_check(criterion: AcceptanceCriterion, workspace_root: Path, output: str)
     params = dict(criterion.params or {})
     try:
         _reject_unknown_keys(params, _ALLOWED_PARAMS[criterion.check_type], criterion.check_type)
-        return handler(params, workspace_root)
+        result = handler(params, workspace_root)
+        if criterion.check_type in _COMMAND_CHECK_TYPES and result.status is CheckStatus.FAIL:
+            # Flaky semantics: rerun once. Consistent failure is a
+            # true FAIL; anything else means the check itself is
+            # unstable and must fail closed as flaky_suspected.
+            rerun = handler(params, workspace_root)
+            if rerun.status is CheckStatus.FAIL:
+                return _fail(f"{result.evidence} [rerun also failed: {rerun.evidence}]")
+            return _unverifiable(
+                f"flaky_suspected: first run failed ({result.evidence}), "
+                f"rerun gave {rerun.status.value} ({rerun.evidence}); "
+                "isolated fail-closed pending adjudication"
+            )
+        return result
     except _ParamError as exc:
         return _unverifiable(str(exc))
     except OSError as exc:
