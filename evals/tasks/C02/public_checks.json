@@ -1,0 +1,29 @@
+{
+  "ticket_id": "C02",
+  "checks": [
+    {
+      "id": "c02-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/duration.py exists",
+      "params": {
+        "path": "output/duration.py"
+      }
+    },
+    {
+      "id": "c02-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "basic durations",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/duration.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert m.parse_duration('1h30m')==5400; assert m.parse_duration('45s')==45; assert m.parse_duration('2d 4h')==187200"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

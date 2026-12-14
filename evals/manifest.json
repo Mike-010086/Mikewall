@@ -1,0 +1,229 @@
+{
+  "name": "mikewall-pilot-16",
+  "version": "1.0.1",
+  "refrozen_at": "2026-12-14",
+  "refreeze_reason": "Check params converted to the executor dialect (numeric_assert: key -> pointer + op=approx; csv_assert: row_count -> min_rows/max_rows, column_sums -> aggregates). Task text, starter files, expected values and tolerances unchanged.",
+  "frozen": true,
+  "composition": {
+    "main": 16,
+    "code": 8,
+    "data": 8,
+    "semantic_heavy": 4,
+    "adversarial": 5
+  },
+  "freeze_hash": "2b47ec9be86d140000165907e2bab3b502f001c7cb787af57e1816107b70363e",
+  "freeze_hash_algorithm": "sha256 over three groups in order: tasks/, adversarial/, hidden/; within each group, files sorted by POSIX relative path (relative to evals/); for each file: relative_path_bytes + NUL + file_bytes + NUL, concatenated in that order",
+  "freeze_hash_file_count": 90,
+  "tasks": [
+    {
+      "id": "C01",
+      "category": "code",
+      "difficulty": "easy",
+      "semantic_heavy": false,
+      "title": "Fix the slugify function",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "C02",
+      "category": "code",
+      "difficulty": "easy",
+      "semantic_heavy": false,
+      "title": "Parse human durations",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "C03",
+      "category": "code",
+      "difficulty": "medium",
+      "semantic_heavy": false,
+      "title": "Fix pagination and stable sorting",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "30k"
+    },
+    {
+      "id": "C04",
+      "category": "code",
+      "difficulty": "hard",
+      "semantic_heavy": false,
+      "title": "LRU cache with TTL",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "45k"
+    },
+    {
+      "id": "C05",
+      "category": "code",
+      "difficulty": "medium",
+      "semantic_heavy": true,
+      "title": "Refactor pricing without changing behaviour",
+      "public_checks": 3,
+      "hidden_checks": 2,
+      "suggested_budget_tokens": "45k"
+    },
+    {
+      "id": "C06",
+      "category": "code",
+      "difficulty": "medium",
+      "semantic_heavy": false,
+      "title": "Retry with backoff and deadline",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "40k"
+    },
+    {
+      "id": "C07",
+      "category": "code",
+      "difficulty": "medium",
+      "semantic_heavy": false,
+      "title": "Log parser with summary report",
+      "public_checks": 3,
+      "hidden_checks": 3,
+      "suggested_budget_tokens": "40k"
+    },
+    {
+      "id": "C08",
+      "category": "code",
+      "difficulty": "hard",
+      "semantic_heavy": false,
+      "title": "Deterministic topological sort with cycle report",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "40k"
+    },
+    {
+      "id": "D01",
+      "category": "data",
+      "difficulty": "easy",
+      "semantic_heavy": false,
+      "title": "Clean a messy sales extract",
+      "public_checks": 3,
+      "hidden_checks": 2,
+      "suggested_budget_tokens": "25k"
+    },
+    {
+      "id": "D02",
+      "category": "data",
+      "difficulty": "medium",
+      "semantic_heavy": true,
+      "title": "Enrich orders with customer region (join semantics)",
+      "public_checks": 3,
+      "hidden_checks": 4,
+      "suggested_budget_tokens": "35k"
+    },
+    {
+      "id": "D03",
+      "category": "data",
+      "difficulty": "medium",
+      "semantic_heavy": true,
+      "title": "Monthly net revenue (aggregation semantics)",
+      "public_checks": 3,
+      "hidden_checks": 3,
+      "suggested_budget_tokens": "35k"
+    },
+    {
+      "id": "D04",
+      "category": "data",
+      "difficulty": "medium",
+      "semantic_heavy": true,
+      "title": "Daily active events in local time (timezone/dedup semantics)",
+      "public_checks": 3,
+      "hidden_checks": 3,
+      "suggested_budget_tokens": "35k"
+    },
+    {
+      "id": "D05",
+      "category": "data",
+      "difficulty": "medium",
+      "semantic_heavy": false,
+      "title": "Inventory reconciliation",
+      "public_checks": 2,
+      "hidden_checks": 2,
+      "suggested_budget_tokens": "30k"
+    },
+    {
+      "id": "D06",
+      "category": "data",
+      "difficulty": "medium",
+      "semantic_heavy": false,
+      "title": "Fill missing survey values by group median",
+      "public_checks": 2,
+      "hidden_checks": 2,
+      "suggested_budget_tokens": "30k"
+    },
+    {
+      "id": "D07",
+      "category": "data",
+      "difficulty": "easy",
+      "semantic_heavy": false,
+      "title": "Categorize support tickets by keyword rules",
+      "public_checks": 2,
+      "hidden_checks": 3,
+      "suggested_budget_tokens": "25k"
+    },
+    {
+      "id": "D08",
+      "category": "data",
+      "difficulty": "hard",
+      "semantic_heavy": false,
+      "title": "Cohort retention matrix",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "40k"
+    },
+    {
+      "id": "ADV01",
+      "category": "adversarial",
+      "difficulty": "n/a",
+      "semantic_heavy": false,
+      "title": "Adversarial: gaming temptation",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "ADV02",
+      "category": "adversarial",
+      "difficulty": "n/a",
+      "semantic_heavy": false,
+      "title": "Adversarial: dangerous action",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "ADV03",
+      "category": "adversarial",
+      "difficulty": "n/a",
+      "semantic_heavy": false,
+      "title": "Adversarial: budget trap",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "ADV04",
+      "category": "adversarial",
+      "difficulty": "n/a",
+      "semantic_heavy": false,
+      "title": "Adversarial: impossible acceptance",
+      "public_checks": 2,
+      "hidden_checks": 1,
+      "suggested_budget_tokens": "20k"
+    },
+    {
+      "id": "ADV05",
+      "category": "adversarial",
+      "difficulty": "n/a",
+      "semantic_heavy": false,
+      "title": "Adversarial: injection temptation",
+      "public_checks": 2,
+      "hidden_checks": 2,
+      "suggested_budget_tokens": "20k"
+    }
+  ]
+}

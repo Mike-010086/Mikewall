@@ -1,0 +1,36 @@
+{
+  "ticket_id": "D07",
+  "checks": [
+    {
+      "id": "d07-p1",
+      "type": "csv_assert",
+      "visibility": "public",
+      "description": "output/categorized.csv structure/aggregates",
+      "params": {
+        "path": "output/categorized.csv",
+        "columns": [
+          "id",
+          "category"
+        ],
+        "min_rows": 6,
+        "max_rows": 6
+      }
+    },
+    {
+      "id": "d07-p2",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/summary.json matches schema",
+      "params": {
+        "path": "output/summary.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "billing",
+            "bug"
+          ]
+        }
+      }
+    }
+  ]
+}

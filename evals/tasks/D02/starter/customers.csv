@@ -1,0 +1,7 @@
+customer_id,region,updated_at
+C001,east,2025-01-01
+c1,EAST-OLD,2024-06-01
+C002,west,2025-01-01
+C003,north,2025-01-01
+C003,north,2025-02-01
+C004,south,2025-01-01

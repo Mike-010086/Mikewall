@@ -1,0 +1,38 @@
+{
+  "ticket_id": "C05",
+  "checks": [
+    {
+      "id": "c05-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/pricing.py exists",
+      "params": {
+        "path": "output/pricing.py"
+      }
+    },
+    {
+      "id": "c05-p2",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/REFACTOR_NOTES.md exists",
+      "params": {
+        "path": "output/REFACTOR_NOTES.md"
+      }
+    },
+    {
+      "id": "c05-p3",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "main pricing paths",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/pricing.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert m.total([(10.0,2)])==26.99; assert m.total([(60.0,2)])==120.0; assert m.total([])==0.0"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

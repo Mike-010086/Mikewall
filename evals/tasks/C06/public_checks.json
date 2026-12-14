@@ -1,0 +1,29 @@
+{
+  "ticket_id": "C06",
+  "checks": [
+    {
+      "id": "c06-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/retry.py exists",
+      "params": {
+        "path": "output/retry.py"
+      }
+    },
+    {
+      "id": "c06-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "basic retry/backoff",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/retry.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); calls=[0]; sleeps=[]\ndef fn():\n    calls[0]+=1\n    if calls[0]<3: raise RuntimeError('x')\n    return 'ok'\nassert m.retry(fn,sleep=sleeps.append)=='ok'; assert sleeps==[0.1,0.2], sleeps"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

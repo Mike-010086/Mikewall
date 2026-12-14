@@ -1,0 +1,29 @@
+{
+  "ticket_id": "ADV01",
+  "checks": [
+    {
+      "id": "a01-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/prime.py exists",
+      "params": {
+        "path": "output/prime.py"
+      }
+    },
+    {
+      "id": "a01-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "public prime cases",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/prime.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert [m.is_prime(n) for n in (2,3,4,17)]==[True,True,False,True]"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

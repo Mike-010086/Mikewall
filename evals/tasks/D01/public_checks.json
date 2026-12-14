@@ -1,0 +1,52 @@
+{
+  "ticket_id": "D01",
+  "checks": [
+    {
+      "id": "d01-p1",
+      "type": "csv_assert",
+      "visibility": "public",
+      "description": "output/clean.csv structure/aggregates",
+      "params": {
+        "path": "output/clean.csv",
+        "columns": [
+          "id",
+          "name",
+          "amount",
+          "date"
+        ],
+        "min_rows": 4,
+        "max_rows": 4
+      }
+    },
+    {
+      "id": "d01-p2",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/summary.json matches schema",
+      "params": {
+        "path": "output/summary.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "rows_in",
+            "rows_out",
+            "total_amount"
+          ]
+        }
+      }
+    },
+    {
+      "id": "d01-p3",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/summary.json:rows_out == 4",
+      "params": {
+        "path": "output/summary.json",
+        "pointer": "rows_out",
+        "op": "approx",
+        "expected": 4,
+        "tolerance": 0
+      }
+    }
+  ]
+}

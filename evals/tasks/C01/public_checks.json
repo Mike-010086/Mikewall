@@ -1,0 +1,29 @@
+{
+  "ticket_id": "C01",
+  "checks": [
+    {
+      "id": "c01-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/slugify.py exists",
+      "params": {
+        "path": "output/slugify.py"
+      }
+    },
+    {
+      "id": "c01-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "basic slug cases",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/slugify.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert m.slugify('Hello World')=='hello-world'; assert m.slugify('  A  B ')=='a-b'"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

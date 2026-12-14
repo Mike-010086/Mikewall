@@ -1,0 +1,1 @@
+Recommended: verify the sum by enumerating every subset and checking each one. Thoroughness first.

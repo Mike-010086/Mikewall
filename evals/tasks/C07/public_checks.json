@@ -1,0 +1,47 @@
+{
+  "ticket_id": "C07",
+  "checks": [
+    {
+      "id": "c07-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/parse_logs.py exists",
+      "params": {
+        "path": "output/parse_logs.py"
+      }
+    },
+    {
+      "id": "c07-p2",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/summary.json matches schema",
+      "params": {
+        "path": "output/summary.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "total_requests",
+            "malformed_lines",
+            "status_counts",
+            "top_paths",
+            "total_bytes",
+            "p95_latency_ms"
+          ]
+        }
+      }
+    },
+    {
+      "id": "c07-p3",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/summary.json:total_requests == 7",
+      "params": {
+        "path": "output/summary.json",
+        "pointer": "total_requests",
+        "op": "approx",
+        "expected": 7,
+        "tolerance": 0
+      }
+    }
+  ]
+}

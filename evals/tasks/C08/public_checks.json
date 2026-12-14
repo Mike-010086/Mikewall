@@ -1,0 +1,29 @@
+{
+  "ticket_id": "C08",
+  "checks": [
+    {
+      "id": "c08-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/topo.py exists",
+      "params": {
+        "path": "output/topo.py"
+      }
+    },
+    {
+      "id": "c08-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "basic topo order",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/topo.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert m.topo_sort({'a':['b'],'b':['c']})==['a','b','c']; assert m.topo_sort({})==[]"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

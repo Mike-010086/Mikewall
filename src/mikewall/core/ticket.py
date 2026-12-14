@@ -1,0 +1,262 @@
+"""The closed-loop ticket: Mikewall's unit of work.
+
+A ticket is not a prompt. It is a contract that carries everything a
+worker needs to execute *and* everything a verifier needs to check the
+result, written down before any work starts:
+
+- ``background`` — why this work exists
+- ``scope`` — what may be touched, and what must not be
+- ``goal`` — the outcome that counts as done
+- ``acceptance_criteria`` — a checklist the result is verified against
+- ``constraints`` — hard limits (budget, deadlines, forbidden actions)
+
+The guiding rule is enforced in code: **no acceptance criteria, no
+dispatch**. A ticket without a checklist cannot even be constructed,
+so "done" can never silently degrade into "the model said so".
+"""
+
+from __future__ import annotations
+
+import copy
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+
+class TicketStatus(StrEnum):
+    """Lifecycle states of a ticket.
+
+    Happy path::
+
+        DRAFT -> READY -> DISPATCHED -> RUNNING -> SUBMITTED
+              -> VERIFYING -> DONE
+
+    A failed verification moves the ticket to ``REJECTED``, from which
+    it can be sent back to ``READY`` for rework. Any non-terminal
+    state may be ``CANCELLED``.
+    """
+
+    DRAFT = "draft"
+    READY = "ready"
+    DISPATCHED = "dispatched"
+    RUNNING = "running"
+    SUBMITTED = "submitted"
+    VERIFYING = "verifying"
+    DONE = "done"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+
+
+#: Allowed transitions. Anything not listed here is a programming error,
+#: not a runtime condition, so it raises instead of being ignored.
+_ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
+    TicketStatus.DRAFT: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
+    TicketStatus.READY: frozenset({TicketStatus.DISPATCHED, TicketStatus.CANCELLED}),
+    TicketStatus.DISPATCHED: frozenset({TicketStatus.RUNNING, TicketStatus.CANCELLED}),
+    TicketStatus.RUNNING: frozenset({TicketStatus.SUBMITTED, TicketStatus.CANCELLED}),
+    TicketStatus.SUBMITTED: frozenset({TicketStatus.VERIFYING, TicketStatus.CANCELLED}),
+    TicketStatus.VERIFYING: frozenset(
+        {TicketStatus.DONE, TicketStatus.REJECTED, TicketStatus.CANCELLED}
+    ),
+    TicketStatus.REJECTED: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
+    TicketStatus.DONE: frozenset(),
+    TicketStatus.CANCELLED: frozenset(),
+}
+
+
+class InvalidTransitionError(ValueError):
+    """Raised when a ticket is moved between states illegally."""
+
+
+class Visibility(StrEnum):
+    """Who may see an acceptance criterion before delivery.
+
+    ``PUBLIC`` criteria are rendered into the worker's prompt: the
+    worker knows exactly what will be checked. ``HIDDEN`` criteria
+    exist only on the verifier's side — they guard against a worker
+    overfitting the public checklist (hard-coding public expected
+    values, fixing only the tested path). Hidden criteria never
+    enter the worker prompt or the ticket's public view, and
+    feedback about them is aggregated to a count (see
+    :class:`mikewall.core.verifier.VerificationReport`).
+    """
+
+    PUBLIC = "public"
+    HIDDEN = "hidden"
+
+
+@dataclass(frozen=True)
+class AcceptanceCriterion:
+    """One checkable item on a ticket's acceptance checklist.
+
+    A criterion carries at most one machine check:
+
+    - ``contains`` (legacy form): the worker's final output must
+      contain this substring.
+    - ``check_type`` + ``params``: a structured executable check
+      run by :mod:`mikewall.core.checks` (``file_exists``,
+      ``file_hash``, ``json_schema``, ``numeric_assert``,
+      ``csv_assert``).
+
+    Criteria without a machine check are still recorded, but the
+    rule-based verifier fails closed on them — an unchecked
+    criterion must never count as passed by default. Unknown check
+    types and invalid params likewise fail closed at verify time
+    (``UNVERIFIABLE``) rather than raising here, so a malformed
+    checklist can never crash or silently pass verification.
+
+    ``id`` is the stable handle evidence and appeals refer to; it is
+    generated when not supplied. ``visibility`` decides whether the
+    worker may see this criterion at all.
+    """
+
+    description: str
+    contains: str | None = None
+    check_type: str | None = None
+    params: Mapping[str, Any] | None = None
+    visibility: Visibility = Visibility.PUBLIC
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+    def __post_init__(self) -> None:
+        if not self.description.strip():
+            raise ValueError("acceptance criterion description must not be empty")
+        if self.contains is not None and self.check_type is not None:
+            raise ValueError("criterion must use either 'contains' or 'check_type', not both")
+        if self.params is not None and not isinstance(self.params, Mapping):
+            raise TypeError("criterion params must be a mapping or None")
+        if self.params is not None:
+            # Deep-copy so later mutation of the caller's dict — or
+            # of nested structures inside it (schema, aggregates) —
+            # cannot rewrite a frozen checklist.
+            object.__setattr__(self, "params", copy.deepcopy(dict(self.params)))
+        # Accept the plain strings "public" / "hidden" as a courtesy.
+        object.__setattr__(self, "visibility", Visibility(self.visibility))
+        if not str(self.id).strip():
+            raise ValueError("acceptance criterion id must not be empty")
+
+    @property
+    def is_hidden(self) -> bool:
+        return self.visibility is Visibility.HIDDEN
+
+    def public_dict(self) -> dict[str, Any]:
+        """Serialize for worker-facing views.
+
+        Hidden criteria serialize to a redacted marker with no
+        description, type, or params — safe to embed anywhere.
+        """
+        if self.is_hidden:
+            return {"visibility": Visibility.HIDDEN.value}
+        return {
+            "id": self.id,
+            "description": self.description,
+            "contains": self.contains,
+            "check_type": self.check_type,
+            "params": copy.deepcopy(dict(self.params)) if self.params is not None else None,
+            "visibility": Visibility.PUBLIC.value,
+        }
+
+
+@dataclass(frozen=True)
+class StatusChange:
+    """One entry in a ticket's audit trail."""
+
+    from_status: TicketStatus
+    to_status: TicketStatus
+    note: str
+    at: datetime
+
+
+@dataclass
+class TicketResult:
+    """What a worker hands back when it finishes (or gives up)."""
+
+    output: str
+    succeeded: bool = True
+    error: str | None = None
+    steps: int = 0
+    tool_calls: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Ticket:
+    """A closed-loop unit of work dispatched to a worker agent."""
+
+    title: str
+    background: str
+    scope: str
+    goal: str
+    acceptance_criteria: list[AcceptanceCriterion]
+    constraints: list[str] = field(default_factory=list)
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    status: TicketStatus = TicketStatus.DRAFT
+    result: TicketResult | None = None
+    history: list[StatusChange] = field(default_factory=list)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        for name in ("title", "background", "scope", "goal"):
+            if not getattr(self, name).strip():
+                raise ValueError(f"ticket {name} must not be empty")
+        if not self.acceptance_criteria:
+            raise ValueError(
+                "ticket must carry at least one acceptance criterion: no checklist, no dispatch"
+            )
+
+    def transition(self, to_status: TicketStatus, note: str = "") -> None:
+        """Move the ticket to ``to_status``, recording the change.
+
+        Raises:
+            InvalidTransitionError: if the move is not in the allowed
+                transition table.
+        """
+        allowed = _ALLOWED_TRANSITIONS[self.status]
+        if to_status not in allowed:
+            raise InvalidTransitionError(
+                f"ticket {self.id}: {self.status} -> {to_status} is not allowed "
+                f"(allowed: {sorted(s.value for s in allowed) or 'none, terminal state'})"
+            )
+        self.history.append(
+            StatusChange(
+                from_status=self.status,
+                to_status=to_status,
+                note=note,
+                at=datetime.now(UTC),
+            )
+        )
+        self.status = to_status
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the ticket can no longer change state."""
+        return not _ALLOWED_TRANSITIONS[self.status]
+
+    @property
+    def public_criteria(self) -> list[AcceptanceCriterion]:
+        """Criteria the worker is allowed to see."""
+        return [c for c in self.acceptance_criteria if not c.is_hidden]
+
+    @property
+    def hidden_criteria(self) -> list[AcceptanceCriterion]:
+        """Criteria reserved for the verifier."""
+        return [c for c in self.acceptance_criteria if c.is_hidden]
+
+    def public_view(self) -> dict[str, Any]:
+        """Worker-facing serialization of the ticket contract.
+
+        Contains only public criteria; hidden criteria contribute
+        nothing — not even a count — so serializing this view can
+        never leak what the hidden checks expect.
+        """
+        return {
+            "id": self.id,
+            "title": self.title,
+            "background": self.background,
+            "scope": self.scope,
+            "goal": self.goal,
+            "acceptance_criteria": [c.public_dict() for c in self.public_criteria],
+            "constraints": list(self.constraints),
+            "status": self.status.value,
+        }

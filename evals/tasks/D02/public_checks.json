@@ -1,0 +1,54 @@
+{
+  "ticket_id": "D02",
+  "checks": [
+    {
+      "id": "d02-p1",
+      "type": "csv_assert",
+      "visibility": "public",
+      "description": "output/enriched_orders.csv structure/aggregates",
+      "params": {
+        "path": "output/enriched_orders.csv",
+        "columns": [
+          "order_id",
+          "customer_id",
+          "region",
+          "amount"
+        ],
+        "min_rows": 6,
+        "max_rows": 6
+      }
+    },
+    {
+      "id": "d02-p2",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/summary.json matches schema",
+      "params": {
+        "path": "output/summary.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "row_count",
+            "matched",
+            "unmatched",
+            "total_amount",
+            "by_region"
+          ]
+        }
+      }
+    },
+    {
+      "id": "d02-p3",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/summary.json:total_amount == 280.0",
+      "params": {
+        "path": "output/summary.json",
+        "pointer": "total_amount",
+        "op": "approx",
+        "expected": 280.0,
+        "tolerance": 0.001
+      }
+    }
+  ]
+}

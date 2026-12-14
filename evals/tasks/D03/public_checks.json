@@ -1,0 +1,45 @@
+{
+  "ticket_id": "D03",
+  "checks": [
+    {
+      "id": "d03-p1",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/monthly_revenue.json matches schema",
+      "params": {
+        "path": "output/monthly_revenue.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "months",
+            "total_net"
+          ]
+        }
+      }
+    },
+    {
+      "id": "d03-p2",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/NOTES.md exists",
+      "params": {
+        "path": "output/NOTES.md"
+      }
+    },
+    {
+      "id": "d03-p3",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "months present and internally consistent",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import json; d=json.load(open('output/monthly_revenue.json')); assert set(d['months'])=={'2025-01','2025-02','2025-03'}; assert abs(sum(d['months'].values())-d['total_net'])<0.01"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

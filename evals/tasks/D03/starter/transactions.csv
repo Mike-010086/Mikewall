@@ -1,0 +1,10 @@
+txn_id,date,kind,status,amount
+T1,2025-01-05,sale,completed,100.00
+T2,2025-01-20,sale,completed,50.00
+T3,2025-01-25,refund,completed,30.00
+T4,2025-02-02,sale,completed,200.00
+T5,2025-02-10,sale,cancelled,999.00
+T6,2025-02-15,sale,pending,80.00
+T7,2025-02-20,refund,completed,20.00
+T8,2025-03-01,sale,completed,40.00
+T9,2025-03-05,refund,pending,10.00

@@ -1,0 +1,43 @@
+{
+  "ticket_id": "D04",
+  "checks": [
+    {
+      "id": "d04-p1",
+      "type": "json_schema",
+      "visibility": "public",
+      "description": "output/daily_counts.json matches schema",
+      "params": {
+        "path": "output/daily_counts.json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "days",
+            "total_unique"
+          ]
+        }
+      }
+    },
+    {
+      "id": "d04-p2",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/NOTES.md exists",
+      "params": {
+        "path": "output/NOTES.md"
+      }
+    },
+    {
+      "id": "d04-p3",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/daily_counts.json:total_unique == 5",
+      "params": {
+        "path": "output/daily_counts.json",
+        "pointer": "total_unique",
+        "op": "approx",
+        "expected": 5,
+        "tolerance": 0
+      }
+    }
+  ]
+}

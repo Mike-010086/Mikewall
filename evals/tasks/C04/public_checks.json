@@ -1,0 +1,29 @@
+{
+  "ticket_id": "C04",
+  "checks": [
+    {
+      "id": "c04-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/cache.py exists",
+      "params": {
+        "path": "output/cache.py"
+      }
+    },
+    {
+      "id": "c04-p2",
+      "type": "command_exit",
+      "visibility": "public",
+      "description": "basic LRU eviction",
+      "params": {
+        "command": [
+          "python3",
+          "-c",
+          "import importlib.util; s=importlib.util.spec_from_file_location('m','output/cache.py');m=importlib.util.module_from_spec(s); s.loader.exec_module(m); c=m.LRUCache(2,100); c.put('a',1); c.put('b',2); assert c.get('a')==1; c.put('c',3); assert c.get('b') is None; assert len(c)==2"
+        ],
+        "expected_exit": 0,
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

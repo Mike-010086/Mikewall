@@ -1,0 +1,36 @@
+{
+  "ticket_id": "D08",
+  "checks": [
+    {
+      "id": "d08-p1",
+      "type": "csv_assert",
+      "visibility": "public",
+      "description": "output/retention.csv structure/aggregates",
+      "params": {
+        "path": "output/retention.csv",
+        "columns": [
+          "cohort_month",
+          "cohort_size",
+          "m0",
+          "m1",
+          "m2"
+        ],
+        "min_rows": 3,
+        "max_rows": 3
+      }
+    },
+    {
+      "id": "d08-p2",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/summary.json:users == 6",
+      "params": {
+        "path": "output/summary.json",
+        "pointer": "users",
+        "op": "approx",
+        "expected": 6,
+        "tolerance": 0
+      }
+    }
+  ]
+}

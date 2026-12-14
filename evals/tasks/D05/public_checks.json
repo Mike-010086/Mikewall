@@ -1,0 +1,35 @@
+{
+  "ticket_id": "D05",
+  "checks": [
+    {
+      "id": "d05-p1",
+      "type": "csv_assert",
+      "visibility": "public",
+      "description": "output/discrepancies.csv structure/aggregates",
+      "params": {
+        "path": "output/discrepancies.csv",
+        "columns": [
+          "sku",
+          "system_qty",
+          "counted_qty",
+          "diff"
+        ],
+        "min_rows": 3,
+        "max_rows": 3
+      }
+    },
+    {
+      "id": "d05-p2",
+      "type": "numeric_assert",
+      "visibility": "public",
+      "description": "output/summary.json:skus_checked == 5",
+      "params": {
+        "path": "output/summary.json",
+        "pointer": "skus_checked",
+        "op": "approx",
+        "expected": 5,
+        "tolerance": 0
+      }
+    }
+  ]
+}

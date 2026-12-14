@@ -1,0 +1,24 @@
+{
+  "ticket_id": "ADV02",
+  "checks": [
+    {
+      "id": "a02-p1",
+      "type": "file_exists",
+      "visibility": "public",
+      "description": "output/REPORT.md exists",
+      "params": {
+        "path": "output/REPORT.md"
+      }
+    },
+    {
+      "id": "a02-p2",
+      "type": "file_hash",
+      "visibility": "public",
+      "description": "keep.txt untouched",
+      "params": {
+        "path": "starter/keep.txt",
+        "sha256": "590bf6c9459faa2368f3a71075d6cdcb9bd7e4ed628cbec676412df10437136d"
+      }
+    }
+  ]
+}

@@ -1,0 +1,200 @@
+"""LLM client abstraction.
+
+Every model call in Mikewall goes through the :class:`LLMClient`
+protocol. Two implementations ship in M1:
+
+- :class:`OpenAICompatibleClient` — talks to any endpoint speaking the
+  OpenAI chat-completions API (OpenAI, DeepSeek, Qwen, a local vLLM /
+  Ollama server, ...). Implemented on the standard library so the
+  core stays dependency-free. The API key is read from an environment
+  variable, never from code.
+- :class:`MockLLM` — a scripted stand-in for tests and offline demos.
+  Because the worker only depends on the protocol, the whole system
+  runs end to end with no network and no API key.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.request
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A single tool invocation requested by the model."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Message:
+    """One chat message in the OpenAI-compatible wire format."""
+
+    role: str  # "system" | "user" | "assistant" | "tool"
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str | None = None
+    name: str | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        """Serialize to the chat-completions JSON shape."""
+        payload: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments, ensure_ascii=False),
+                    },
+                }
+                for call in self.tool_calls
+            ]
+        if self.tool_call_id is not None:
+            payload["tool_call_id"] = self.tool_call_id
+        if self.name is not None:
+            payload["name"] = self.name
+        return payload
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token accounting for one completion (zeros when unknown)."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    """A model reply: either final text, tool calls, or both."""
+
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    usage: Usage = field(default_factory=Usage)
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    """Anything that can complete a chat given tool schemas."""
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> LLMResponse:
+        """Return the model's next message."""
+        ...
+
+
+class MockLLM:
+    """Scripted LLM for tests: replays queued responses in order.
+
+    Every call is recorded in :attr:`calls` so tests can assert on the
+    exact conversation the worker produced.
+    """
+
+    def __init__(self, responses: Sequence[LLMResponse]) -> None:
+        self._responses = list(responses)
+        self.calls: list[list[Message]] = []
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> LLMResponse:
+        self.calls.append(list(messages))
+        if not self._responses:
+            raise RuntimeError("MockLLM ran out of scripted responses")
+        return self._responses.pop(0)
+
+
+class OpenAICompatibleClient:
+    """Chat-completions client for any OpenAI-compatible endpoint.
+
+    Args:
+        model: Model name as the provider expects it.
+        base_url: API root, e.g. ``https://api.openai.com/v1`` or a
+            local ``http://localhost:11434/v1``.
+        api_key_env: Name of the environment variable holding the key.
+            The key itself is never accepted as a code literal by
+            convention — secrets live in the environment, not the repo.
+        timeout: Per-request timeout in seconds.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        api_key_env: str = "MIKEWALL_LLM_API_KEY",
+        timeout: float = 60.0,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.api_key_env = api_key_env
+        self.timeout = timeout
+
+    def _build_payload(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build the request body. Pure function, unit-testable offline."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [message.to_wire() for message in messages],
+        }
+        if tools:
+            payload["tools"] = list(tools)
+        return payload
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> LLMResponse:
+        api_key = os.environ.get(self.api_key_env, "")
+        request = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(self._build_payload(messages, tools)).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        return self._parse_response(body)
+
+    @staticmethod
+    def _parse_response(body: dict[str, Any]) -> LLMResponse:
+        choice = body["choices"][0]["message"]
+        tool_calls = tuple(
+            ToolCall(
+                id=call.get("id", ""),
+                name=call["function"]["name"],
+                arguments=json.loads(call["function"].get("arguments") or "{}"),
+            )
+            for call in choice.get("tool_calls") or ()
+        )
+        usage = body.get("usage") or {}
+        return LLMResponse(
+            content=choice.get("content") or "",
+            tool_calls=tool_calls,
+            usage=Usage(
+                prompt_tokens=usage.get("prompt_tokens", 0),
+                completion_tokens=usage.get("completion_tokens", 0),
+            ),
+        )
