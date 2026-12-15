@@ -2,7 +2,7 @@
 
 Each acceptance criterion may name a ``check_type`` plus ``params``;
 this module executes it against the workspace and returns a
-three-state result:
+four-state result:
 
 - ``PASS`` — the check ran and the expectation held.
 - ``FAIL`` — the check ran and the expectation did not hold.
@@ -12,6 +12,9 @@ three-state result:
   the verifier treats it as not passed (fail closed), while keeping
   it distinguishable from an honest failure so a broken checklist is
   never confused with bad work.
+- ``QUARANTINED`` — the check proved unstable (flaky); the
+  criterion is isolated out of the verdict, counted as neither
+  pass nor fail (see flaky semantics below).
 
 Supported check types (v1):
 
@@ -48,11 +51,15 @@ Flaky semantics: a ``command_exit``/``pytest_run`` check that
 ``FAIL``\ s is rerun once. A consistent second failure is a true
 ``FAIL``. Inconsistent results (fail then pass, or fail then
 unverifiable) mark the check ``flaky_suspected`` and return
-``UNVERIFIABLE``: an unstable check must neither pass the ticket
-nor convict the work, so it fails closed until the appeal channel
-adjudicates it. The rerun doubles the cost of genuinely failing
-command checks; that cost is part of the ticket's budget story,
-not hidden.
+``QUARANTINED``: the criterion is isolated out of the verdict --
+counted as neither pass nor fail -- and the ticket is judged on
+its remaining criteria. Quarantine is not a pass: if every
+criterion is quarantined there is no evidence left, so the
+ticket must not be released as done (fail closed, see
+:class:`mikewall.core.verifier.VerificationReport`). The rerun
+doubles the cost of genuinely failing command checks; reruns are
+counted on the result (``CheckResult.reruns``) so the verifier
+can charge them to the ticket budget instead of hiding them.
 
 Trust boundary, stated plainly: the checklist is operator-authored
 and command checks execute with the verifier's own permissions in
@@ -162,19 +169,32 @@ _AGGREGATE_KEYS = frozenset({"column", "agg", "op", "expected", "tolerance"})
 
 
 class CheckStatus(StrEnum):
-    """Three-state outcome of one executed acceptance check."""
+    """Outcome of one executed acceptance check.
+
+    ``QUARANTINED`` is the flaky-isolation state: the check proved
+    unstable (inconsistent reruns, or an upheld flaky appeal), so
+    the criterion is excluded from the verdict — neither pass nor
+    fail. It is not a fourth way to pass; a ticket whose criteria
+    are all quarantined has no evidence and must not be released.
+    """
 
     PASS = "pass"
     FAIL = "fail"
     UNVERIFIABLE = "unverifiable"
+    QUARANTINED = "quarantined"
 
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Outcome of executing one criterion, with human-readable evidence."""
+    """Outcome of executing one criterion, with human-readable evidence.
+
+    ``reruns`` counts extra executions beyond the first (the flaky
+    rerun), so callers can charge rerun cost to the ticket budget.
+    """
 
     status: CheckStatus
     evidence: str
+    reruns: int = 0
 
 
 def _pass(evidence: str) -> CheckResult:
@@ -649,12 +669,22 @@ _DISPATCH = {
 }
 
 
-def run_check(criterion: AcceptanceCriterion, workspace_root: Path, output: str) -> CheckResult:
+def run_check(
+    criterion: AcceptanceCriterion,
+    workspace_root: Path,
+    output: str,
+    *,
+    flaky_rerun: bool = True,
+) -> CheckResult:
     """Execute one criterion; never raises for checklist/input problems.
 
     Anything that prevents execution — unknown type, invalid params,
     unreadable input, escaping path — is ``UNVERIFIABLE``, so the
     ticket fails closed instead of crashing or silently passing.
+
+    ``flaky_rerun=False`` runs the check exactly once with no
+    automatic rerun; the appeal channel's machine review uses it
+    to observe raw run-to-run consistency itself.
     """
     if criterion.check_type is None:
         if criterion.contains is None:
@@ -671,17 +701,29 @@ def run_check(criterion: AcceptanceCriterion, workspace_root: Path, output: str)
     try:
         _reject_unknown_keys(params, _ALLOWED_PARAMS[criterion.check_type], criterion.check_type)
         result = handler(params, workspace_root)
-        if criterion.check_type in _COMMAND_CHECK_TYPES and result.status is CheckStatus.FAIL:
+        if (
+            flaky_rerun
+            and criterion.check_type in _COMMAND_CHECK_TYPES
+            and result.status is CheckStatus.FAIL
+        ):
             # Flaky semantics: rerun once. Consistent failure is a
             # true FAIL; anything else means the check itself is
-            # unstable and must fail closed as flaky_suspected.
+            # unstable, so the criterion is quarantined out of the
+            # verdict (neither pass nor fail) and the ticket is
+            # judged on its remaining criteria.
             rerun = handler(params, workspace_root)
             if rerun.status is CheckStatus.FAIL:
-                return _fail(f"{result.evidence} [rerun also failed: {rerun.evidence}]")
-            return _unverifiable(
+                return CheckResult(
+                    CheckStatus.FAIL,
+                    f"{result.evidence} [rerun also failed: {rerun.evidence}]",
+                    reruns=1,
+                )
+            return CheckResult(
+                CheckStatus.QUARANTINED,
                 f"flaky_suspected: first run failed ({result.evidence}), "
                 f"rerun gave {rerun.status.value} ({rerun.evidence}); "
-                "isolated fail-closed pending adjudication"
+                "criterion quarantined, judged on remaining criteria",
+                reruns=1,
             )
         return result
     except _ParamError as exc:

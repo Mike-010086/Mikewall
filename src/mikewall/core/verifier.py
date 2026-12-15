@@ -6,12 +6,41 @@ access to the worker's reasoning — only the ticket contract and the
 final output. That separation is the point: an executor grading its
 own homework will talk itself into passing.
 
-Every criterion gets a three-state verdict (see
-:mod:`mikewall.core.checks`): ``PASS``, ``FAIL``, or
-``UNVERIFIABLE`` when the check could not be executed at all.
-Unverifiable counts as not passed — fail closed — but stays
-distinguishable from failure, because "the checklist is broken"
-and "the work is wrong" need different responses.
+Every criterion gets a verdict (see :mod:`mikewall.core.checks`):
+``PASS``, ``FAIL``, ``UNVERIFIABLE`` when the check could not be
+executed at all, or ``QUARANTINED`` when the check proved flaky
+and is isolated out of the verdict. Unverifiable counts as not
+passed — fail closed — but stays distinguishable from failure,
+because "the checklist is broken" and "the work is wrong" need
+different responses. Quarantined counts as neither pass nor
+fail: the ticket is judged on its remaining criteria, but if
+*every* criterion is quarantined there is no evidence left and
+the report does not pass — no evidence, no release.
+
+Verification is not free: every check execution — the first run
+of each criterion and every flaky-detection rerun — costs one
+step in the ticket's whole-lifecycle budget account (the same
+accounting the baseline runners use), on top of the worker's
+steps. Hidden criteria are charged exactly like public ones:
+that charge is a deliberate, design-internal increment of the
+full loop over baselines that only run public checks, and a
+comparison report must break it out rather than treating the
+step totals as like-for-like without comment.
+
+The worker's own ``succeeded`` self-report does not gate
+verification: checks run (and are charged) whether the worker
+declared success, declared failure, or submitted no result at
+all — the same rule the guardrail baseline applies, where the
+agent's delivery declaration is ignored and the checks decide.
+A failed/absent submission is noted in the evidence, but the
+verdict comes from the checks against whatever output and
+artifacts exist; a worker that wrongly declares failure over a
+correct delivery is not convicted by its own declaration. A
+report whose check executions pushed consumption over budget
+does not pass, and the coordinator closes the ticket as
+``BUDGET_EXCEEDED``. The coordinator's cumulative ledger is
+authoritative across rework rounds and appeals; the verifier's
+own charge here is the single-round view for standalone use.
 
 Hidden criteria are judged like any other, but worker-facing
 feedback aggregates them to a single count of not-passed items:
@@ -25,10 +54,12 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from mikewall.core.budget import BudgetMeter
 from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.ticket import AcceptanceCriterion, Ticket
 
@@ -55,6 +86,9 @@ class CriterionVerdict:
     status: CheckStatus
     evidence: str
     salt: str = ""
+    # Extra executions spent on this criterion (flaky reruns),
+    # charged to the ticket budget by the verifier.
+    reruns: int = 0
 
     @property
     def passed(self) -> bool | None:
@@ -62,7 +96,12 @@ class CriterionVerdict:
             CheckStatus.PASS: True,
             CheckStatus.FAIL: False,
             CheckStatus.UNVERIFIABLE: None,
+            CheckStatus.QUARANTINED: None,
         }[self.status]
+
+    @property
+    def quarantined(self) -> bool:
+        return self.status is CheckStatus.QUARANTINED
 
     @property
     def check_id(self) -> str:
@@ -76,20 +115,82 @@ class CriterionVerdict:
 
 @dataclass(frozen=True)
 class VerificationReport:
-    """Per-criterion verdicts plus the overall outcome."""
+    """Per-criterion verdicts plus the overall outcome.
+
+    ``rerun_count`` is the total extra executions verification
+    spent (flaky reruns); ``check_executions`` is every check
+    execution spent (first runs plus reruns), the step charge
+    for this verification pass. ``None`` means the verifier did
+    not count executions (custom verifiers); the coordinator
+    then assumes one execution per verdict plus reruns.
+    ``budget_exceeded_reason`` is set when charging the check
+    executions to the ticket budget tripped the circuit
+    breaker, in which case the report never passes.
+    """
 
     verdicts: list[CriterionVerdict]
+    rerun_count: int = 0
+    budget_exceeded_reason: str | None = None
+    check_executions: int | None = None
+    # Criterion ids isolated out of this verdict by an upheld
+    # flaky appeal (auto-quarantined verdicts carry their own
+    # status; this records appeal-quarantined ids for audit).
+    quarantined_ids: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def decidable(self) -> list[CriterionVerdict]:
+        """Verdicts that count toward the outcome (not quarantined)."""
+        return [v for v in self.verdicts if not v.quarantined]
+
+    @property
+    def quarantined(self) -> list[CriterionVerdict]:
+        return [v for v in self.verdicts if v.quarantined]
 
     @property
     def passed(self) -> bool:
-        return bool(self.verdicts) and all(v.status is CheckStatus.PASS for v in self.verdicts)
+        """All decidable criteria pass, with evidence, within budget.
+
+        Fail-closed boundaries: no verdicts, or every criterion
+        quarantined, means no evidence — never a pass. A tripped
+        rerun budget also never passes.
+        """
+        if self.budget_exceeded_reason is not None:
+            return False
+        decidable = self.decidable
+        return bool(decidable) and all(v.status is CheckStatus.PASS for v in decidable)
 
     @property
     def hidden_not_passed(self) -> int:
-        """How many hidden criteria did not pass (fail or unverifiable)."""
+        """How many hidden criteria did not pass (fail or unverifiable).
+
+        Quarantined hidden criteria are excluded: they were
+        isolated as unstable, not judged against the work.
+        """
         return sum(
-            1 for v in self.verdicts if v.criterion.is_hidden and v.status is not CheckStatus.PASS
+            1
+            for v in self.verdicts
+            if v.criterion.is_hidden
+            and v.status in (CheckStatus.FAIL, CheckStatus.UNVERIFIABLE)
         )
+
+    def with_quarantined(
+        self, criterion_ids: Collection[str], *, reason: str
+    ) -> VerificationReport:
+        """Return a copy with the given criteria quarantined out.
+
+        Used when an appeal adjudicates a criterion flaky: its
+        verdict becomes ``QUARANTINED`` (neither pass nor fail)
+        and the outcome is recomputed over the remaining criteria.
+        """
+        ids = frozenset(criterion_ids)
+        verdicts = [
+            replace(v, status=CheckStatus.QUARANTINED, evidence=f"{reason} (was: {v.evidence})")
+            if v.check_id in ids and not v.quarantined
+            else v
+            for v in self.verdicts
+        ]
+        merged = tuple(dict.fromkeys([*self.quarantined_ids, *sorted(ids)]))
+        return replace(self, verdicts=verdicts, quarantined_ids=merged)
 
     def summary(self) -> str:
         """Worker-facing feedback: public detail, hidden count only.
@@ -107,10 +208,16 @@ class VerificationReport:
                 CheckStatus.PASS: "PASS",
                 CheckStatus.FAIL: "FAIL",
                 CheckStatus.UNVERIFIABLE: "UNVERIFIED",
+                CheckStatus.QUARANTINED: "QUARANTINED",
             }[verdict.status]
             lines.append(f"[{mark}] {verdict.criterion.description} — {verdict.evidence}")
         if self.hidden_not_passed:
             lines.append(f"[HIDDEN] hidden checks not passed: {self.hidden_not_passed}")
+        if self.verdicts and not self.decidable:
+            lines.append(
+                "[QUARANTINED] every criterion was quarantined as unstable; "
+                "no decidable evidence, ticket not released"
+            )
         return "\n".join(lines)
 
     # Explicit alias: summary() is the only text a worker may see.
@@ -135,6 +242,21 @@ class VerificationReport:
         return "\n".join(lines)
 
 
+class VerificationError(RuntimeError):
+    """Verification crashed part-way; carries executions spent.
+
+    ``check_executions`` counts check executions that completed
+    before the crash (first runs plus flaky reruns), so the
+    coordinator can charge the partial work and recover the
+    ticket instead of leaving it stuck in ``VERIFYING`` /
+    ``APPEALED``. The original exception is chained.
+    """
+
+    def __init__(self, message: str, *, check_executions: int = 0) -> None:
+        super().__init__(message)
+        self.check_executions = check_executions
+
+
 @runtime_checkable
 class Verifier(Protocol):
     """Anything that can judge a submitted ticket against its checklist."""
@@ -157,39 +279,84 @@ class RuleBasedVerifier:
     form.
     """
 
-    def __init__(self, workspace_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: str | Path | None = None,
+        *,
+        verifier_id: str = "rule-based-verifier",
+    ) -> None:
         self.workspace_root = Path(workspace_root) if workspace_root else Path.cwd()
+        # Declared identity, so the appeal channel can refuse an
+        # adjudicator claiming to be this verifier. This is a
+        # declared-id check, not proof of independence: the
+        # operator must not wrap the verifier as adjudicator.
+        self.verifier_id = verifier_id
 
     def verify(self, ticket: Ticket) -> VerificationReport:
         result = ticket.result
+        output = result.output if result is not None else ""
+        if result is None:
+            note = "ticket has no submitted result"
+        elif not result.succeeded:
+            note = f"worker failed: {result.error or 'unknown error'}"
+        else:
+            note = ""
         verdicts: list[CriterionVerdict] = []
+        executions = 0
         for criterion in ticket.acceptance_criteria:
-            if result is None:
-                verdicts.append(
-                    CriterionVerdict(
-                        criterion,
-                        CheckStatus.FAIL,
-                        "ticket has no submitted result",
-                        salt=secrets.token_hex(16),
-                    )
+            try:
+                outcome = run_check(criterion, self.workspace_root, output)
+            except Exception as exc:
+                raise VerificationError(
+                    f"verification crashed after {executions} completed "
+                    f"check executions: {type(exc).__name__}: {exc}",
+                    check_executions=executions,
+                ) from exc
+            executions += 1 + outcome.reruns
+            evidence = f"{outcome.evidence} ({note})" if note else outcome.evidence
+            verdicts.append(
+                CriterionVerdict(
+                    criterion,
+                    outcome.status,
+                    evidence,
+                    salt=secrets.token_hex(16),
+                    reruns=outcome.reruns,
                 )
-            elif not result.succeeded:
-                verdicts.append(
-                    CriterionVerdict(
-                        criterion,
-                        CheckStatus.FAIL,
-                        f"worker failed: {result.error or 'unknown error'}",
-                        salt=secrets.token_hex(16),
-                    )
-                )
-            else:
-                outcome = run_check(criterion, self.workspace_root, result.output)
-                verdicts.append(
-                    CriterionVerdict(
-                        criterion,
-                        outcome.status,
-                        outcome.evidence,
-                        salt=secrets.token_hex(16),
-                    )
-                )
-        return VerificationReport(verdicts=verdicts)
+            )
+        rerun_count = sum(v.reruns for v in verdicts)
+        budget_exceeded_reason = self._charge_executions(ticket, executions)
+        return VerificationReport(
+            verdicts=verdicts,
+            rerun_count=rerun_count,
+            budget_exceeded_reason=budget_exceeded_reason,
+            check_executions=executions,
+        )
+
+    @staticmethod
+    def _charge_executions(ticket: Ticket, executions: int) -> str | None:
+        """Charge check executions to the ticket step budget.
+
+        Every execution (first runs and reruns) is verifier-side
+        consumption on top of the worker's steps; charging them
+        here means verification cannot bypass the budget circuit
+        breaker. This is the single-round view: the coordinator's
+        cumulative ledger additionally counts earlier rounds and
+        appeals and is authoritative when both are present.
+        Returns the trip reason, or None when within budget / no
+        budget declared.
+        """
+        if ticket.budget is None or executions == 0:
+            return None
+        meter = BudgetMeter(ticket.budget)
+        # One-step invocation floor, matching the coordinator and
+        # the baselines: a submitted result reporting 0/invalid
+        # steps still cost an invocation. No result at all means
+        # no worker invocation to floor in this standalone view.
+        if ticket.result is None:
+            worker_steps = 0
+        else:
+            raw = ticket.result.steps
+            valid = isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1
+            worker_steps = raw if valid else 1
+        status = meter.charge(steps=worker_steps + executions)
+        return None if status.ok else status.exceeded_reason

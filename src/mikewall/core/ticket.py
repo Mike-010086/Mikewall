@@ -18,6 +18,7 @@ so "done" can never silently degrade into "the model said so".
 from __future__ import annotations
 
 import copy
+import secrets
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -37,11 +38,17 @@ class TicketStatus(StrEnum):
               -> VERIFYING -> DONE
 
     A failed verification moves the ticket to ``REJECTED``, from which
-    it can be sent back to ``READY`` for rework. Any non-terminal
-    state may be ``CANCELLED``. Crossing the declared budget moves
-    the ticket to the terminal ``BUDGET_EXCEEDED`` state: it is
-    never verified or released as done (see
-    :mod:`mikewall.core.budget`).
+    it can be sent back to ``READY`` for rework, or to ``APPEALED``
+    when the checklist itself is disputed (see
+    :mod:`mikewall.core.appeal`). An appeal resolves to ``DONE``
+    (upheld or quarantined and the re-judged delivery passes),
+    ``READY`` (upheld but the delivery still fails the revised
+    checklist), or back to ``REJECTED`` (appeal not upheld). Any
+    non-terminal state may be ``CANCELLED``. Crossing the declared
+    budget moves the ticket to the terminal ``BUDGET_EXCEEDED``
+    state: it is never verified or released as done (see
+    :mod:`mikewall.core.budget`). Terminal states cannot be
+    appealed.
     """
 
     DRAFT = "draft"
@@ -52,6 +59,7 @@ class TicketStatus(StrEnum):
     VERIFYING = "verifying"
     DONE = "done"
     REJECTED = "rejected"
+    APPEALED = "appealed"
     BUDGET_EXCEEDED = "budget_exceeded"
     CANCELLED = "cancelled"
 
@@ -60,7 +68,9 @@ class TicketStatus(StrEnum):
 #: not a runtime condition, so it raises instead of being ignored.
 _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
     TicketStatus.DRAFT: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
-    TicketStatus.READY: frozenset({TicketStatus.DISPATCHED, TicketStatus.CANCELLED}),
+    TicketStatus.READY: frozenset(
+        {TicketStatus.DISPATCHED, TicketStatus.BUDGET_EXCEEDED, TicketStatus.CANCELLED}
+    ),
     TicketStatus.DISPATCHED: frozenset(
         {TicketStatus.RUNNING, TicketStatus.BUDGET_EXCEEDED, TicketStatus.CANCELLED}
     ),
@@ -78,11 +88,35 @@ _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
             TicketStatus.CANCELLED,
         }
     ),
-    TicketStatus.REJECTED: frozenset({TicketStatus.READY, TicketStatus.CANCELLED}),
+    TicketStatus.REJECTED: frozenset(
+        {
+            TicketStatus.READY,
+            TicketStatus.APPEALED,
+            TicketStatus.BUDGET_EXCEEDED,
+            TicketStatus.CANCELLED,
+        }
+    ),
+    TicketStatus.APPEALED: frozenset(
+        {
+            TicketStatus.DONE,
+            TicketStatus.READY,
+            TicketStatus.REJECTED,
+            TicketStatus.BUDGET_EXCEEDED,
+            TicketStatus.CANCELLED,
+        }
+    ),
     TicketStatus.DONE: frozenset(),
     TicketStatus.BUDGET_EXCEEDED: frozenset(),
     TicketStatus.CANCELLED: frozenset(),
 }
+
+
+#: Minimum accepted ``checklist_salt`` length. The default is
+#: ``secrets.token_hex(16)`` (32 hex chars); an empty or short
+#: caller-supplied salt would leave the logged freeze hash
+#: dictionary-attackable against low-entropy hidden expectations,
+#: so construction refuses it instead of silently weakening the seal.
+MIN_CHECKLIST_SALT_LENGTH = 16
 
 
 class InvalidTransitionError(ValueError):
@@ -218,6 +252,17 @@ class Ticket:
     # longer hashes to this value: frozen means frozen, not just
     # recorded. (An upheld appeal will re-freeze at a new version.)
     frozen_checklist_hash: str | None = None
+    # Per-ticket salt for the checklist hash (see
+    # MIN_CHECKLIST_SALT_LENGTH below).
+    # mikewall.core.events.checklist_hash). The salt never enters
+    # the event log or the worker-facing view while the ticket is
+    # in flight, so a logged freeze hash cannot be dictionary-
+    # attacked against low-entropy hidden expectations. It is
+    # revealed only in the post-terminal audit report. Tickets
+    # whose frozen hash was computed before salting (or with a
+    # different salt) fail the freeze check closed and must be
+    # re-planned; there is no silent unsalted fallback.
+    checklist_salt: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: TicketStatus = TicketStatus.DRAFT
     result: TicketResult | None = None
@@ -231,6 +276,28 @@ class Ticket:
         if not self.acceptance_criteria:
             raise ValueError(
                 "ticket must carry at least one acceptance criterion: no checklist, no dispatch"
+            )
+        # Criterion ids are the handle evidence, quarantine, and
+        # appeals refer to. A duplicated id (public or hidden)
+        # would let one criterion's quarantine/verdict spill over
+        # onto another and could release a ticket whose same-id
+        # criterion still fails, so duplicates are refused here.
+        seen_ids: set[str] = set()
+        for criterion in self.acceptance_criteria:
+            if criterion.id in seen_ids:
+                raise ValueError(
+                    f"duplicate acceptance criterion id {criterion.id!r}: "
+                    "criterion ids must be unique within a ticket"
+                )
+            seen_ids.add(criterion.id)
+        if (
+            not isinstance(self.checklist_salt, str)
+            or len(self.checklist_salt) < MIN_CHECKLIST_SALT_LENGTH
+        ):
+            raise ValueError(
+                "ticket checklist_salt must be a string of at least "
+                f"{MIN_CHECKLIST_SALT_LENGTH} characters; an empty or short "
+                "salt leaves the checklist freeze hash attackable"
             )
         if self.budget is not None and not isinstance(self.budget, Budget):
             raise TypeError("ticket budget must be a Budget or None")

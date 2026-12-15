@@ -17,13 +17,19 @@ ticket's state can be reconstructed by replaying its events.
 
 Sealing rule: while a ticket is in flight, events never carry
 hidden-criteria content. The freeze event records only the
-checklist hash (which covers hidden items without revealing
-them) and the public count; verdict events record per-item
-status for public checks, evidence hashes for all checks, and
-only the *count* of hidden checks not passed. Unsealing the full
-record after the ticket closes is the audit report's job
-(:meth:`mikewall.core.verifier.VerificationReport.audit_summary`),
-not the log's.
+salted checklist hash (which covers hidden items without
+revealing them, and cannot be dictionary-attacked without the
+per-ticket salt) and the public count; verdict events record
+per-item status and evidence hashes for public checks only, the
+*count* of hidden checks not passed, and the count of quarantined
+hidden checks — never a list whose length would reveal how many
+hidden criteria exist. Appeal events reference a hidden
+criterion by id only, with the filer's evidence redacted, and
+appeal-resolution events carry no per-item rerun statuses for
+hidden criteria. Unsealing the full record after the ticket
+reaches a terminal state is the audit report's job
+(:func:`mikewall.core.appeal.unseal_audit`); the log records
+that an unsealing happened, never the unsealed content.
 
 Storage: in-memory by default; pass a path for SQLite persistence
 (standard library only). The SQLite table is append-only in fact,
@@ -42,14 +48,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from mikewall.core.ticket import Ticket, TicketStatus
+from mikewall.core.ticket import MIN_CHECKLIST_SALT_LENGTH, Ticket, TicketStatus
 
 GENESIS_HASH = "0" * 64
 
 
 class EventType(StrEnum):
-    """Lifecycle event kinds. Appeal/approval kinds are reserved
-    now so the log format does not change when those channels land."""
+    """Lifecycle event kinds. Approval kinds are reserved now so
+    the log format does not change when that channel lands."""
 
     TICKET_CREATED = "ticket_created"
     CHECKLIST_FROZEN = "checklist_frozen"
@@ -57,9 +63,11 @@ class EventType(StrEnum):
     WORKER_SUBMITTED = "worker_submitted"
     VERDICT_RECORDED = "verdict_recorded"
     BUDGET_EXCEEDED = "budget_exceeded"
-    RUN_FAILED = "run_failed"  # worker/verifier crashed; ticket cancelled
-    APPEAL_FILED = "appeal_filed"  # reserved: appeal channel
-    APPEAL_RESOLVED = "appeal_resolved"  # reserved: appeal channel
+    RUN_FAILED = "run_failed"  # worker/verifier/adjudicator crashed; state recovered
+    APPEAL_FILED = "appeal_filed"
+    APPEAL_RESOLVED = "appeal_resolved"
+    CRITERION_QUARANTINED = "criterion_quarantined"
+    AUDIT_UNSEALED = "audit_unsealed"
     APPROVAL_REQUESTED = "approval_requested"  # reserved: approval gate
     APPROVAL_DECIDED = "approval_decided"  # reserved: approval gate
 
@@ -126,9 +134,20 @@ def checklist_hash(ticket: Ticket) -> str:
     """Fingerprint the full checklist, hidden items included.
 
     The hash proves *which* checklist judged the ticket without
-    revealing hidden expectations: after the ticket closes, anyone
-    holding the checklist can recompute it and match the freeze
+    revealing hidden expectations. It is salted with the ticket's
+    per-ticket ``checklist_salt``, which is never written to the
+    event log or the worker-facing view while the ticket is in
+    flight: an unsalted hash of a low-entropy hidden expectation
+    (a short substring, a small number) could be dictionary-
+    attacked offline from the log alone. The salt is revealed in
+    the post-terminal audit report, after which anyone holding
+    the checklist can recompute the hash and match the freeze
     event recorded before work started.
+
+    Compatibility: a ``frozen_checklist_hash`` computed before
+    salting (or under a different salt) will not match and the
+    freeze check fails closed; such tickets must be re-planned
+    rather than silently accepted under the old unsalted scheme.
     """
     items = [
         {
@@ -141,7 +160,16 @@ def checklist_hash(ticket: Ticket) -> str:
         }
         for criterion in ticket.acceptance_criteria
     ]
-    return hashlib.sha256(_canonical(items).encode()).hexdigest()
+    salt = getattr(ticket, "checklist_salt", "")
+    if not isinstance(salt, str) or len(salt) < MIN_CHECKLIST_SALT_LENGTH:
+        # Construction enforces this; a salt shortened afterwards
+        # (attribute mutation) must fail closed here too, never
+        # fall back to an unsalted/weakly salted hash.
+        raise ValueError(
+            "ticket checklist_salt is missing or too short; refusing "
+            "to compute a weakly salted checklist hash"
+        )
+    return hashlib.sha256(f"{salt}|{_canonical(items)}".encode()).hexdigest()
 
 
 class EventLog:
@@ -316,6 +344,15 @@ class ReplayState:
     hidden_not_passed: int | None = None
     budget_exceeded_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    # Appeal channel: how many disputes were filed (refused
+    # duplicates counted separately), their outcomes in order,
+    # criteria quarantined out of verdicts, and whether the
+    # sealed hidden record has been unsealed for audit.
+    appeal_count: int = 0
+    appeal_refused_count: int = 0
+    appeal_outcomes: list[str] = field(default_factory=list)
+    quarantined_criterion_ids: list[str] = field(default_factory=list)
+    audit_unsealed: bool = False
     event_count: int = 0
     last_seq: int = 0
 
@@ -350,4 +387,26 @@ def replay(events: list[TicketEvent], ticket_id: str) -> ReplayState:
             state.usage = dict(payload.get("usage") or {})
         elif event.type is EventType.WORKER_SUBMITTED or event.type is EventType.RUN_FAILED:
             state.usage = dict(payload.get("usage") or state.usage)
+        elif event.type is EventType.APPEAL_FILED:
+            if payload.get("refused"):
+                state.appeal_refused_count += 1
+            else:
+                state.appeal_count += 1
+        elif event.type is EventType.APPEAL_RESOLVED:
+            if payload.get("outcome"):
+                state.appeal_outcomes.append(str(payload["outcome"]))
+            if payload.get("version") is not None:
+                state.version = payload["version"]
+        elif event.type is EventType.CRITERION_QUARANTINED:
+            criterion_id = payload.get("criterion_id")
+            if payload.get("lifted"):
+                # Standing quarantine re-proved on a rework round
+                # and lifted: the criterion is judged normally
+                # again, so it leaves the quarantined set.
+                if criterion_id in state.quarantined_criterion_ids:
+                    state.quarantined_criterion_ids.remove(str(criterion_id))
+            elif criterion_id and criterion_id not in state.quarantined_criterion_ids:
+                state.quarantined_criterion_ids.append(str(criterion_id))
+        elif event.type is EventType.AUDIT_UNSEALED:
+            state.audit_unsealed = True
     return state

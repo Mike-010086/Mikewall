@@ -94,17 +94,19 @@ def test_command_invalid_params_are_unverifiable(tmp_path: Path) -> None:
         assert result.status is CheckStatus.UNVERIFIABLE, params
 
 
-def test_flaky_command_is_isolated_unverifiable(tmp_path: Path) -> None:
+def test_flaky_command_is_quarantined(tmp_path: Path) -> None:
     # Fails the first time, passes the rerun: inconsistent results
-    # must neither pass nor convict — flaky_suspected, fail closed.
+    # must neither pass nor convict — flaky_suspected, quarantined
+    # out of the verdict (judged on the remaining criteria).
     code = (
         "import pathlib,sys;"
         "p=pathlib.Path('ran-once');"
         "sys.exit(0 if p.exists() else (p.write_text('1'), 1)[1])"
     )
     result = run_check(criterion("command_exit", {"command": py(code)}), tmp_path, "")
-    assert result.status is CheckStatus.UNVERIFIABLE
+    assert result.status is CheckStatus.QUARANTINED
     assert "flaky_suspected" in result.evidence
+    assert result.reruns == 1  # rerun cost is countable for budget charging
 
 
 # ---------------------------------------------------------------------------
