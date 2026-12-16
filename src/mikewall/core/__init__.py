@@ -1,4 +1,6 @@
-"""Core engine: tickets, coordinator, worker loop, verifier, LLM seam."""
+"""Core engine: tickets, coordinator, worker loop, verifier, LLM seam,
+workspace-copy staging (copy-level isolation only, not an OS sandbox).
+"""
 
 from mikewall.core.appeal import (
     AcceptanceDispute,
@@ -47,6 +49,21 @@ from mikewall.core.llm import (
     ToolCall,
     Usage,
 )
+from mikewall.core.staging import (
+    DEFAULT_EXCLUDE_PATTERNS,
+    MARKER_FILENAME,
+    ManifestEntry,
+    PromoteResult,
+    StagedWorkspace,
+    StagingError,
+    build_manifest,
+    discard,
+    manifest_from_dict,
+    manifest_to_dict,
+    promote,
+    stage_workspace,
+    verify_manifest,
+)
 from mikewall.core.ticket import (
     AcceptanceCriterion,
     InvalidTransitionError,
@@ -58,6 +75,7 @@ from mikewall.core.ticket import (
 from mikewall.core.verifier import (
     CriterionVerdict,
     RuleBasedVerifier,
+    VerificationError,
     VerificationReport,
     Verifier,
 )
@@ -121,4 +139,17 @@ __all__ = [
     "TicketEvent",
     "checklist_hash",
     "replay",
+    "DEFAULT_EXCLUDE_PATTERNS",
+    "MARKER_FILENAME",
+    "ManifestEntry",
+    "PromoteResult",
+    "StagedWorkspace",
+    "StagingError",
+    "build_manifest",
+    "discard",
+    "manifest_from_dict",
+    "manifest_to_dict",
+    "promote",
+    "stage_workspace",
+    "verify_manifest",
 ]
