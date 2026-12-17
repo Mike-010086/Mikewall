@@ -39,6 +39,12 @@ Fail-closed rules:
   refused in a manifest: their content may be a hidden file linked
   under a harmless name, which is exactly what the copy must not
   contain.
+- The marker inside the copy carries only kind/version/id/time —
+  never the source path, the exclude patterns, or what was left
+  out, so it does not tell the worker where hidden material lives
+  (that record stays on the operator-side ``StagedWorkspace``).
+- Setuid/setgid/sticky bits never land: staging and promote strip
+  them, and a manifest records permission bits only (``0o777``).
 - Timing precondition: stage/promote guarantees ("what was
   verified is what lands") hold only while the worker is stopped
   and no concurrent writer mutates the source, staged, or target
@@ -88,12 +94,19 @@ _MARKER_KIND = "mikewall-staging"
 # so "hidden" excludes any file or directory with exactly that
 # name at any depth (likewise ".hidden", "Hidden", "HIDDEN"),
 # while "hidden_test.py", "keyboard.py" and "monkey.txt" are kept.
-# The secret-file patterns (.env*, *.pem, *.key, id_*, credentials*,
-# *.p12) are deliberately aggressive: a credential file has no
-# business in a worker's copy, and a false positive (an "id_*.py"
-# helper, a ".envrc") costs one excluded file, recorded in
+# The secret-file patterns (.env*, *.env, *.pem, *.key, id_*,
+# *secret*, *credential*, *token*, *password*, *passwd*, *.p12)
+# are deliberately aggressive substring matches: "secrets.yaml",
+# "my-credentials.json" and "api_token.py" are exactly the common
+# namings a prefix-only list leaks. A credential file has no
+# business in a worker's copy, and a false positive (a
+# "tokenizer.py", a "secret_handling.py" module, an "id_*.py"
+# helper) costs one excluded file, recorded in
 # StagedWorkspace.excluded. Pass exclude=... to stage_workspace to
-# replace this list.
+# replace this list. Naming is still not a content guarantee:
+# "env.txt" or "hidden2/answers.txt" match nothing here ("*env*"
+# would exclude every environment module, "*hidden*" every
+# hidden_test.py) — rename such material or pass exclude=.
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".git",
     ".venv",
@@ -108,10 +121,15 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".hidden",
     "*.pyc",
     ".env*",
+    "*.env",
     "*.pem",
     "*.key",
     "id_*",
-    "credentials*",
+    "*secret*",
+    "*credential*",
+    "*token*",
+    "*password*",
+    "*passwd*",
     "*.p12",
 )
 
@@ -126,7 +144,7 @@ class ManifestEntry:
 
     sha256: str
     size: int
-    mode: int  # permission bits only (stat.S_IMODE)
+    mode: int  # permission bits only (stat.S_IMODE & 0o777; no setuid/setgid/sticky)
 
     def to_dict(self) -> dict[str, Any]:
         return {"sha256": self.sha256, "size": self.size, "mode": self.mode}
@@ -152,8 +170,13 @@ class ManifestEntry:
                 raise StagingError(f"manifest entry {name} is not an integer: {value!r}")
         if size < 0:
             raise StagingError(f"manifest entry size is negative: {size}")
-        if not 0 <= mode <= 0o7777:
-            raise StagingError(f"manifest entry mode out of range: {mode!r}")
+        if not 0 <= mode <= 0o777:
+            # Special bits (setuid/setgid/sticky) are never recorded
+            # or landed; a manifest carrying them is refused rather
+            # than silently normalized.
+            raise StagingError(
+                f"manifest entry mode out of range or carries special bits: {mode!r}"
+            )
         return cls(sha256=sha256, size=size, mode=mode)
 
 
@@ -220,7 +243,9 @@ def stage_workspace(
 
     Excluded paths (default :data:`DEFAULT_EXCLUDE_PATTERNS`) and
     symlinks/special files never enter the copy; what was left out
-    is recorded on the returned object and in the marker file.
+    is recorded on the returned object only — the marker inside
+    the copy carries no source path, patterns, or excluded names,
+    so it does not point the worker at the hidden material.
     Hardlinked files (``st_nlink > 1``) are likewise skipped and
     recorded in ``skipped_hardlinks``: their content may be a
     hidden file linked under a harmless name, and copying it would
@@ -288,18 +313,22 @@ def stage_workspace(
                     destination = staged_path / rel
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(entry, destination)
-                    shutil.copymode(entry, destination)
+                    # Permission bits only: setuid/setgid/sticky
+                    # never enter the worker's copy.
+                    os.chmod(
+                        destination,
+                        stat.S_IMODE(entry.lstat().st_mode) & 0o777,
+                    )
+        # Minimal marker: identity only. The source path, exclude
+        # patterns and skipped/excluded names stay on the
+        # operator-side StagedWorkspace — inside the copy they
+        # would leak where hidden material lives and give an
+        # absolute-path probe its target.
         marker = {
             "kind": _MARKER_KIND,
             "version": 1,
             "staging_id": staging_id,
-            "source": str(source_real),
             "created_at": datetime.now(UTC).isoformat(),
-            "exclude_patterns": list(patterns),
-            "excluded": excluded,
-            "skipped_symlinks": skipped_symlinks,
-            "skipped_special": skipped_special,
-            "skipped_hardlinks": skipped_hardlinks,
         }
         (staged_path / MARKER_FILENAME).write_text(
             json.dumps(marker, indent=2, sort_keys=True), encoding="utf-8"
@@ -340,10 +369,12 @@ def _read_marker(path: Path) -> dict[str, Any]:
         raise StagingError(f"staging marker in {path} has no staging_id; refusing")
     if marker.get("version") != 1:
         raise StagingError(f"staging marker in {path} has unsupported version; refusing")
-    if not isinstance(marker.get("source"), str) or not marker["source"]:
-        raise StagingError(f"staging marker in {path} has no source; refusing")
     if not isinstance(marker.get("created_at"), str) or not marker["created_at"]:
         raise StagingError(f"staging marker in {path} has no created_at; refusing")
+    # No source/excluded fields are required or read: current
+    # markers do not carry them (they would leak the hidden tree's
+    # location to the worker); older markers that still have them
+    # are accepted and the extra fields ignored.
     return marker
 
 
@@ -412,7 +443,11 @@ def build_manifest(root: str | Path) -> Manifest:
             for chunk in iter(lambda: handle.read(65536), b""):
                 digest.update(chunk)
         manifest[rel] = ManifestEntry(
-            sha256=digest.hexdigest(), size=info.st_size, mode=stat.S_IMODE(info.st_mode)
+            sha256=digest.hexdigest(),
+            size=info.st_size,
+            # Permission bits only: special bits are stripped on
+            # promote, so the manifest must not claim them either.
+            mode=stat.S_IMODE(info.st_mode) & 0o777,
         )
     return manifest
 
@@ -484,7 +519,9 @@ def promote(
     Semantics and boundaries:
 
     - Files are written per-file atomically (temp file in the
-      destination directory + ``os.replace``), preserving mode bits.
+      destination directory + ``os.replace``), preserving
+      permission bits; setuid/setgid/sticky bits are stripped and
+      never land in the target.
     - A target file that already exists with different content is a
       conflict: ``on_conflict="refuse"`` (default) aborts the whole
       promote before writing anything; ``"overwrite"`` replaces it.
@@ -578,7 +615,7 @@ def promote(
                 backup = backup_dir / rel
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(destination, backup)
-                shutil.copymode(destination, backup)
+                os.chmod(backup, stat.S_IMODE(destination.lstat().st_mode) & 0o777)
                 backups[rel] = backup
             else:
                 created.append(destination)
@@ -597,6 +634,10 @@ def promote(
 
 
 def _fingerprint(path: Path) -> ManifestEntry:
+    # Deliberately unmasked: an existing target file carrying
+    # special bits must compare unequal to the (masked) manifest
+    # entry, so promote treats it as a conflict / overwrites it
+    # stripped instead of leaving setuid in place as "identical".
     info = path.lstat()
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return ManifestEntry(sha256=digest, size=info.st_size, mode=stat.S_IMODE(info.st_mode))
@@ -637,7 +678,9 @@ def _atomic_copy(source: Path, destination: Path) -> None:
     try:
         with os.fdopen(fd, "wb") as out, source.open("rb") as handle:
             shutil.copyfileobj(handle, out)
-        shutil.copymode(source, temp_name)
+        # Permission bits only: a staged setuid/setgid/sticky file
+        # lands as a plain file, never with special bits.
+        os.chmod(temp_name, stat.S_IMODE(source.lstat().st_mode) & 0o777)
         os.replace(temp_name, destination)
     except BaseException:
         Path(temp_name).unlink(missing_ok=True)
@@ -650,8 +693,8 @@ def discard(staged: StagedWorkspace | str | Path) -> None:
     Honest claim: the marker check is a guard against discarding
     the wrong directory by mistake, **not** proof of ownership. A
     directory without a structurally complete marker (matching
-    ``kind``, supported ``version``, non-empty ``staging_id``,
-    ``source`` and ``created_at``) — or a symlink, or a file — is
+    ``kind``, supported ``version``, non-empty ``staging_id`` and
+    ``created_at``) — or a symlink, or a file — is
     refused, so an accidental path cannot be deleted. But any
     same-user process can forge a complete marker, so this does
     not defend against a malicious same-user actor; that needs

@@ -60,7 +60,24 @@ estimated; adjudicator elapsed time is charged), an undecided
 dispute closes as ``error`` — never falsely as rejected — and
 the ticket returns to ``REJECTED`` for rework (or closes
 ``BUDGET_EXCEEDED`` if the crash charge itself tripped the
-budget), then the original exception propagates.
+budget), then the original exception propagates. This includes
+``BaseException`` (``KeyboardInterrupt``/``SystemExit`` from a
+worker, verifier, machine review, or adjudicator): the failure
+is recorded and the ticket recovered to a retryable state
+before the interrupt propagates, so Ctrl-C never leaves a
+ticket silently stuck in ``RUNNING``/``VERIFYING`` with a log
+that disagrees. A verifier report that does not correspond to
+the checklist (verdict ids missing, extra, or duplicated, or an
+execution count below the verdict count) is likewise refused
+through the same recovery path — a malformed report must never
+reach ``DONE``.
+
+Event-log writes are ordered before the state mutation they
+record wherever the coordinator controls both: if the log
+refuses an append (closed, stale writer), the ticket/dispute
+state is rolled back to what it was, so the operation can be
+retried after the log is fixed instead of leaving state and
+log permanently forked.
 
 The coordinator also routes the appeal channel
 (:mod:`mikewall.core.appeal`): filing a dispute against a criterion
@@ -149,6 +166,20 @@ from mikewall.core.verifier import (
     Verifier,
 )
 from mikewall.core.worker import Worker, WorkerRun
+from mikewall.errors import MikewallError
+
+
+class VerificationContractError(MikewallError, ValueError):
+    """A verifier report does not correspond to the checklist.
+
+    Raised (after crash recovery, so the ticket is not stuck
+    ``VERIFYING``) when verdict ids are missing/extra/duplicated
+    against the frozen checklist, a verdict is malformed, or the
+    reported execution count is impossible (negative, or below
+    one execution per verdict). Independent verification is the
+    core claim; the coordinator validates the report's structure
+    instead of trusting any verifier implementation blindly.
+    """
 
 
 @dataclass
@@ -187,6 +218,27 @@ def _clamped_count(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
     return max(0, value)
+
+
+def _clamped_elapsed(value: object) -> float:
+    """A snapshot elapsed value, clamped to a finite non-negative float.
+
+    A tampered snapshot must not crash restore (BudgetUsage now rejects
+    non-finite values) nor silently clear the clock: ``inf`` becomes a
+    huge finite value so the time budget trips, NaN/negative/non-numeric
+    become 0 (the caller marks metering estimated in that case).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        elapsed = float(value)
+    except OverflowError:  # huge int snapshot
+        return 1e308
+    if elapsed != elapsed or elapsed < 0:  # NaN or negative
+        return 0.0
+    if elapsed == float("inf"):
+        return 1e308
+    return elapsed
 
 
 def _reported_count(value: object, *, minimum: int) -> tuple[int, bool]:
@@ -315,8 +367,12 @@ class SimpleCoordinator:
                 "the same object cannot hold both"
             )
         self.adjudicator = adjudicator
-        if appeal_rerun_count < 1:
-            raise AppealError("appeal_rerun_count must be at least 1")
+        if (
+            not isinstance(appeal_rerun_count, int)
+            or isinstance(appeal_rerun_count, bool)
+            or appeal_rerun_count < 1
+        ):
+            raise AppealError("appeal_rerun_count must be an int >= 1")
         self.appeal_rerun_count = appeal_rerun_count
         if (
             not isinstance(max_rework_rounds, int)
@@ -335,7 +391,19 @@ class SimpleCoordinator:
         self._appeal_refused: dict[str, int] = {}
         self._ledgers: dict[str, BudgetLedger] = {}
         self._ledger_seeded: set[str] = set()
-        self._fingerprints: dict[str, str] = {}
+        # Delivery fingerprints keyed by (ticket_id, dispute_id):
+        # dispute ids are caller-supplied and may repeat across
+        # tickets; a bare dispute-id key would let one ticket's
+        # fingerprint overwrite another's.
+        self._fingerprints: dict[tuple[str, str], str] = {}
+        # Filed-dispute field snapshots, same key: adjudication
+        # executes the dispute as filed, so post-filing mutation
+        # of criterion/remedy/claim/filer is refused, not obeyed.
+        self._dispute_snapshots: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+        # Latest checklist freeze hash seen in the event log per
+        # ticket, so checklist integrity is judged against the
+        # log's record, not only the ticket's mutable field.
+        self._freeze_hashes: dict[str, str] = {}
         self._restored_seq: dict[str, int] = {}
         self._verdict_statuses: dict[str, dict[str, str]] = {}
         self._hidden_not_passed: dict[str, int] = {}
@@ -370,15 +438,72 @@ class SimpleCoordinator:
             self._restored_seq[ticket.id] = max(
                 self._restored_seq.get(ticket.id, 0), event.seq
             )
+            if type_ is EventType.CHECKLIST_FROZEN and payload:
+                freeze_hash = payload.get("checklist_hash")
+                if isinstance(freeze_hash, str):
+                    self._freeze_hashes[ticket.id] = freeze_hash
 
     def _transition(self, ticket: Ticket, to_status: TicketStatus, note: str = "") -> None:
-        from_status = ticket.status
-        ticket.transition(to_status, note=note)
+        # Log first, mutate second: if the append fails (closed
+        # log, stale writer) the ticket is exactly as it was and
+        # the operation can be retried, instead of state and log
+        # forking with the ticket stuck mid-lifecycle. Legality
+        # is pre-checked so a refused transition writes nothing.
+        if not isinstance(note, str):
+            raise TypeError("transition note must be a string")
+        from_status = TicketStatus(ticket.status)
+        if not ticket.can_transition(to_status):
+            # Delegate to transition() for the canonical error.
+            ticket.transition(to_status, note=note)
+            return  # pragma: no cover - transition() raised above
         self._emit(
             ticket,
             EventType.STATUS_CHANGED,
             {"from": from_status.value, "to": to_status.value, "note": note},
         )
+        ticket.transition(to_status, note=note)
+
+    @staticmethod
+    def _quarantine_id_hash(ticket: Ticket, criterion_id: str) -> str:
+        """Salted hash naming a hidden criterion in the log.
+
+        Quarantine events for hidden criteria carry this instead
+        of the criterion id, so the log cannot enumerate the
+        sealed checklist; a coordinator holding the ticket (and
+        its salt) can still match the hash back to the criterion
+        when restoring standing quarantines after a restart.
+        """
+        salt = getattr(ticket, "checklist_salt", "")
+        return hashlib.sha256(f"{salt}|quarantine|{criterion_id}".encode()).hexdigest()
+
+    def _emit_quarantine(
+        self,
+        ticket: Ticket,
+        criterion: AcceptanceCriterion,
+        *,
+        source: str,
+        dispute_id: str | None = None,
+        lifted: bool = False,
+        fresh_status: str | None = None,
+    ) -> None:
+        """Record a quarantine (or its lifting) without unsealing.
+
+        Public criteria are named by id; hidden criteria only by
+        salted id hash — never the id itself.
+        """
+        payload: dict = {"source": source, "version": ticket.version}
+        if criterion.is_hidden:
+            payload["hidden"] = True
+            payload["criterion_id_hash"] = self._quarantine_id_hash(ticket, criterion.id)
+        else:
+            payload["criterion_id"] = criterion.id
+        if dispute_id is not None:
+            payload["dispute_id"] = dispute_id
+        if lifted:
+            payload["lifted"] = True
+        if fresh_status is not None:
+            payload["fresh_status"] = fresh_status
+        self._emit(ticket, EventType.CRITERION_QUARANTINED, payload)
 
     def _record_creation(self, ticket: Ticket) -> None:
         if ticket.frozen_checklist_hash is None:
@@ -417,12 +542,20 @@ class SimpleCoordinator:
         """
         if self.event_log is None:
             return
+        # Adopt anything another writer appended to the shared
+        # file first, so this coordinator neither misses foreign
+        # events nor is refused as a stale writer on its next
+        # append. A closed log surfaces here as EventLogError
+        # before any state is touched.
+        self.event_log.refresh()
         watermark = self._restored_seq.get(ticket_id, 0)
-        for event in self.event_log.events(ticket_id):
-            if event.seq <= watermark:
-                continue
+        for event in self.event_log.events_since(ticket_id, watermark):
             watermark = max(watermark, event.seq)
             payload = event.payload
+            if event.type is EventType.CHECKLIST_FROZEN:
+                freeze_hash = payload.get("checklist_hash")
+                if isinstance(freeze_hash, str):
+                    self._freeze_hashes[ticket_id] = freeze_hash
             if payload.get("metering_estimated"):
                 self._metering_estimated[ticket_id] = True
             if (
@@ -438,7 +571,7 @@ class SimpleCoordinator:
                         BudgetUsage(
                             steps=_clamped_count(snapshot.get("steps")),
                             tokens=_clamped_count(snapshot.get("tokens")),
-                            elapsed_seconds=float(snapshot.get("elapsed_seconds") or 0.0),
+                            elapsed_seconds=_clamped_elapsed(snapshot.get("elapsed_seconds")),
                             metering_estimated=bool(
                                 snapshot.get("metering_estimated")
                             ),
@@ -478,7 +611,9 @@ class SimpleCoordinator:
                             disputes.append(placeholder)
                     fingerprint = payload.get("delivery_fingerprint")
                     if isinstance(fingerprint, str):
-                        self._fingerprints[str(payload["dispute_id"])] = fingerprint
+                        self._fingerprints[(ticket_id, str(payload["dispute_id"]))] = (
+                            fingerprint
+                        )
             elif event.type is EventType.APPEAL_RESOLVED:
                 outcome = payload.get("outcome")
                 for dispute in self._disputes.get(ticket_id, []):
@@ -489,6 +624,18 @@ class SimpleCoordinator:
                             dispute.adjudicator_id = str(payload["adjudicator_id"])
             elif event.type is EventType.CRITERION_QUARANTINED:
                 criterion_id = payload.get("criterion_id")
+                if not criterion_id and payload.get("criterion_id_hash") and ticket is not None:
+                    # Hidden criterion, named by salted id hash
+                    # only; match it back against this ticket's
+                    # checklist. Without the ticket object the
+                    # standing quarantine cannot be restored —
+                    # the seal is not weakened for bookkeeping.
+                    for criterion in ticket.acceptance_criteria:
+                        if self._quarantine_id_hash(ticket, criterion.id) == payload[
+                            "criterion_id_hash"
+                        ]:
+                            criterion_id = criterion.id
+                            break
                 if criterion_id:
                     standing = self._quarantined.setdefault(ticket_id, set())
                     if payload.get("lifted"):
@@ -600,12 +747,44 @@ class SimpleCoordinator:
                 f"ticket {ticket.id}: duplicate acceptance criterion ids; refusing"
             )
 
-    @staticmethod
-    def _checklist_intact(ticket: Ticket) -> bool:
-        return (
-            ticket.frozen_checklist_hash is None
-            or checklist_hash(ticket) == ticket.frozen_checklist_hash
-        )
+    def _log_freeze_hash(self, ticket: Ticket) -> str | None:
+        """The latest freeze hash the event log recorded, if any."""
+        cached = self._freeze_hashes.get(ticket.id)
+        if cached is not None:
+            return cached
+        if self.event_log is None:
+            return None
+        latest: str | None = None
+        for event in self.event_log.events(ticket.id):
+            if event.type is EventType.CHECKLIST_FROZEN:
+                freeze_hash = event.payload.get("checklist_hash")
+                if isinstance(freeze_hash, str):
+                    latest = freeze_hash
+        if latest is not None:
+            self._freeze_hashes[ticket.id] = latest
+        return latest
+
+    def _checklist_intact(self, ticket: Ticket) -> bool:
+        """Whether the checklist still matches its freeze record.
+
+        Judged against the event log's freeze hash when the log
+        has one: rewriting the criteria *and* recomputing
+        ``ticket.frozen_checklist_hash`` in-process does not fool
+        the check, because the log recorded the original hash
+        before work started. The ticket field must agree too.
+        Without a log (or a freeze event) the field alone decides.
+        A checklist mutated before its first freeze was recorded
+        is indistinguishable from the original — that is the
+        constructing operator's trust domain, stated plainly.
+        """
+        current = checklist_hash(ticket)
+        if (
+            ticket.frozen_checklist_hash is not None
+            and current != ticket.frozen_checklist_hash
+        ):
+            return False
+        log_hash = self._log_freeze_hash(ticket)
+        return log_hash is None or current == log_hash
 
     def _require_intact_checklist(
         self, ticket: Ticket, dispute: AcceptanceDispute | None = None
@@ -1086,45 +1265,56 @@ class SimpleCoordinator:
         started = time.monotonic()
         try:
             run = self.worker.run(ticket)
-        except Exception as exc:
+        except BaseException as exc:
+            # BaseException included: KeyboardInterrupt/SystemExit
+            # mid-run must still record the failure and recover
+            # the ticket before propagating, never leave it stuck
+            # RUNNING with a log that disagrees. Recovery is
+            # best-effort — if the log itself is broken, the
+            # original interrupt still wins.
             ticket.budget = declared_budget
-            # Crash floor: the invocation happened, so charge the
-            # one-step minimum plus measured elapsed and flag the
-            # unknown remainder estimated — same salvage rule as
-            # the baseline runners.
-            self._charge(
-                ticket,
-                steps=1,
-                elapsed_seconds=time.monotonic() - started,
-                metering_estimated=True,
-            )
-            self._ledger_seeded.add(ticket.id)
-            # A crash must not leave the ticket RUNNING with a log
-            # that disagrees: record it, cancel, then re-raise so
-            # the programming error stays visible.
-            for change in ticket.history[history_before:]:
+            try:
+                # Crash floor: the invocation happened, so charge
+                # the one-step minimum plus measured elapsed and
+                # flag the unknown remainder estimated — same
+                # salvage rule as the baseline runners.
+                self._charge(
+                    ticket,
+                    steps=1,
+                    elapsed_seconds=time.monotonic() - started,
+                    metering_estimated=True,
+                )
+                self._ledger_seeded.add(ticket.id)
+                for change in ticket.history[history_before:]:
+                    self._emit(
+                        ticket,
+                        EventType.STATUS_CHANGED,
+                        {
+                            "from": change.from_status.value,
+                            "to": change.to_status.value,
+                            "note": change.note,
+                        },
+                    )
                 self._emit(
                     ticket,
-                    EventType.STATUS_CHANGED,
+                    EventType.RUN_FAILED,
                     {
-                        "from": change.from_status.value,
-                        "to": change.to_status.value,
-                        "note": change.note,
+                        "phase": "worker",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "charged_steps": 1,
+                        "metering_estimated": True,
+                        **self._budget_payload(ticket),
                     },
                 )
-            self._emit(
-                ticket,
-                EventType.RUN_FAILED,
-                {
-                    "phase": "worker",
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "charged_steps": 1,
-                    "metering_estimated": True,
-                    **self._budget_payload(ticket),
-                },
-            )
-            if not ticket.is_terminal:
-                self._transition(ticket, TicketStatus.CANCELLED, note="worker crashed")
+                if not ticket.is_terminal:
+                    self._transition(
+                        ticket, TicketStatus.CANCELLED, note="worker crashed"
+                    )
+            except Exception:
+                if isinstance(exc, Exception):
+                    raise
+                # Interrupt in flight: recovery failed (e.g. log
+                # closed); do not mask the interrupt with it.
             raise
         measured_elapsed = time.monotonic() - started
         ticket.budget = declared_budget
@@ -1259,6 +1449,90 @@ class SimpleCoordinator:
             metering_estimated=self._is_metering_estimated(ticket),
         )
 
+    @staticmethod
+    def _validate_report(ticket: Ticket, report: VerificationReport) -> int:
+        """Validate a verifier report against the checklist.
+
+        Returns the execution count to charge. Verdict ids must
+        correspond exactly to the checklist ids — missing, extra,
+        or duplicated verdicts refuse the report, so a verifier
+        bug (or a fabricated verdict) cannot reach DONE. The
+        execution count must be a non-negative int at or above
+        one per verdict; ``None`` means uncounted and is derived
+        as verdicts + reruns. Raises
+        :class:`VerificationContractError` on any mismatch; the
+        caller routes it through crash recovery.
+        """
+        if not isinstance(report, VerificationReport):
+            raise VerificationContractError(
+                f"verifier returned {type(report).__name__}, not a VerificationReport"
+            )
+        verdicts = report.verdicts
+        if not isinstance(verdicts, (list, tuple)):
+            raise VerificationContractError("verification report verdicts must be a list")
+        for verdict in verdicts:
+            if not isinstance(verdict, CriterionVerdict):
+                raise VerificationContractError(
+                    "verification report verdicts must be CriterionVerdict items, "
+                    f"got {type(verdict).__name__}"
+                )
+            if not isinstance(verdict.status, CheckStatus):
+                raise VerificationContractError(
+                    "verdict has invalid status "
+                    f"{verdict.status!r}"
+                )
+            if (
+                not isinstance(verdict.reruns, int)
+                or isinstance(verdict.reruns, bool)
+                or verdict.reruns < 0
+            ):
+                raise VerificationContractError(
+                    "verdict has invalid reruns "
+                    f"{verdict.reruns!r}"
+                )
+        verdict_ids = [verdict.check_id for verdict in verdicts]
+        checklist_ids = [criterion.id for criterion in ticket.acceptance_criteria]
+        if sorted(verdict_ids) != sorted(checklist_ids):
+            # Counts only: checklist ids include hidden criteria, and
+            # this error lands in the event log — naming ids would
+            # unseal them (recheck N1).
+            error = VerificationContractError(
+                "verifier verdicts do not correspond to the checklist: "
+                f"{len(verdict_ids)} verdict(s) for "
+                f"{len(checklist_ids)} checklist item(s)"
+            )
+            # At least the verdicts presented cost executions.
+            error.check_executions = len(verdicts)  # type: ignore[attr-defined]
+            raise error
+        rerun_count = report.rerun_count
+        if (
+            not isinstance(rerun_count, int)
+            or isinstance(rerun_count, bool)
+            or rerun_count < 0
+        ):
+            error = VerificationContractError(
+                f"verifier rerun_count must be a non-negative int, got {rerun_count!r}"
+            )
+            error.check_executions = len(verdicts)  # type: ignore[attr-defined]
+            raise error
+        executions = report.check_executions
+        if executions is None:
+            return len(verdicts) + rerun_count
+        if (
+            not isinstance(executions, int)
+            or isinstance(executions, bool)
+            or executions < len(verdicts) + rerun_count
+        ):
+            error = VerificationContractError(
+                "verifier check_executions must be an int >= verdicts + "
+                f"reruns ({len(verdicts) + rerun_count}), got "
+                f"{executions!r}; refusing "
+                "free or negative verification"
+            )
+            error.check_executions = len(verdicts)  # type: ignore[attr-defined]
+            raise error
+        return executions
+
     def _verify_and_record(
         self,
         ticket: Ticket,
@@ -1280,14 +1554,18 @@ class SimpleCoordinator:
 
         The log carries public per-item status and evidence
         hashes, the hidden not-passed count, public quarantined
-        ids plus a hidden quarantined count — never a list whose
-        length reveals how many hidden criteria exist.
+        ids plus a hidden quarantined count, and public execution
+        counts only — never a list whose length reveals how many
+        hidden criteria exist, and never a total execution count
+        from which that number could be derived by arithmetic.
+        The verifier's report is structurally validated against
+        the checklist before anything is recorded or released.
         """
         self._restore(ticket, ticket.id)
         self._validate_unique_ids(ticket)
         workspace_changed: bool | None = None
         if dispute is not None:
-            filed_fingerprint = self._fingerprints.get(dispute.id)
+            filed_fingerprint = self._fingerprints.get((ticket.id, dispute.id))
             if filed_fingerprint is not None:
                 # Compared before any check executes, so re-
                 # judgement side effects cannot masquerade as
@@ -1316,34 +1594,52 @@ class SimpleCoordinator:
                 ],
                 check_executions=0,
             )
+            executions = 0
         else:
             try:
                 report = self.verifier.verify(ticket)
-            except Exception as exc:
+                executions = self._validate_report(ticket, report)
+            except BaseException as exc:
                 # Never leave the ticket stuck VERIFYING/APPEALED:
                 # charge executions completed before the crash
                 # (unknown count = estimated), log, recover to
-                # REJECTED, then propagate.
+                # REJECTED, then propagate. BaseException included
+                # so an interrupt during verification is recorded
+                # and recovered before it propagates; a malformed
+                # report (VerificationContractError) takes the
+                # same path, charged at the one-per-verdict floor.
                 executions_done = getattr(exc, "check_executions", None)
                 known = (
                     isinstance(executions_done, int)
                     and not isinstance(executions_done, bool)
                     and executions_done >= 0
                 )
-                self._recover_from_crash(
-                    ticket,
-                    dispute,
-                    phase="rejudgement" if dispute is not None else "verification",
-                    exc=exc,
-                    steps=executions_done if known else 0,
-                    elapsed_seconds=time.monotonic() - started,
-                    metering_estimated=not known,
-                )
+                try:
+                    self._recover_from_crash(
+                        ticket,
+                        dispute,
+                        phase="rejudgement" if dispute is not None else "verification",
+                        exc=exc,
+                        steps=executions_done if known else 0,
+                        elapsed_seconds=time.monotonic() - started,
+                        metering_estimated=not known,
+                    )
+                except Exception:
+                    if isinstance(exc, Exception):
+                        raise
                 raise
+            # Judge by the checklist's own criterion objects, so a
+            # verifier cannot relabel a hidden criterion public
+            # (or vice versa) by returning a same-id substitute.
+            by_id = {c.id: c for c in ticket.acceptance_criteria}
+            report = replace(
+                report,
+                verdicts=[
+                    replace(verdict, criterion=by_id[verdict.check_id])
+                    for verdict in report.verdicts
+                ],
+            )
         elapsed = time.monotonic() - started
-        executions = report.check_executions
-        if executions is None:
-            executions = len(report.verdicts) + report.rerun_count
         standing = self._quarantined.setdefault(ticket.id, set())
         current_ids = {c.id for c in ticket.acceptance_criteria}
         standing.intersection_update(current_ids)
@@ -1358,28 +1654,18 @@ class SimpleCoordinator:
                 fresh = verdict_by_id.get(criterion_id)
                 if fresh is not None and fresh.status is not CheckStatus.QUARANTINED:
                     standing.discard(criterion_id)
-                    self._emit(
+                    self._emit_quarantine(
                         ticket,
-                        EventType.CRITERION_QUARANTINED,
-                        {
-                            "criterion_id": criterion_id,
-                            "source": "rework_reproof",
-                            "lifted": True,
-                            "fresh_status": fresh.status.value,
-                            "version": ticket.version,
-                        },
+                        fresh.criterion,
+                        source="rework_reproof",
+                        lifted=True,
+                        fresh_status=fresh.status.value,
                     )
         for verdict in report.quarantined:
             if verdict.check_id not in standing:
                 standing.add(verdict.check_id)
-                self._emit(
-                    ticket,
-                    EventType.CRITERION_QUARANTINED,
-                    {
-                        "criterion_id": verdict.check_id,
-                        "source": "flaky_suspected",
-                        "version": ticket.version,
-                    },
+                self._emit_quarantine(
+                    ticket, verdict.criterion, source="flaky_suspected"
                 )
         status = self._charge(ticket, steps=executions, elapsed_seconds=elapsed)
         if ticket.budget is not None:
@@ -1419,8 +1705,24 @@ class SimpleCoordinator:
                 "quarantined_hidden_count": sum(
                     1 for v in report.quarantined if v.criterion.is_hidden
                 ),
-                "rerun_count": report.rerun_count,
-                "check_executions": executions,
+                # Public execution counts only: a total
+                # check_executions/rerun_count next to the freeze
+                # event's public_count would let any log reader
+                # derive the hidden checklist size by subtraction.
+                "public_rerun_count": (
+                    sum(v.reruns for v in report.verdicts if not v.criterion.is_hidden)
+                    if executions
+                    else 0
+                ),
+                "public_check_executions": (
+                    sum(
+                        1 + v.reruns
+                        for v in report.verdicts
+                        if not v.criterion.is_hidden
+                    )
+                    if executions
+                    else 0
+                ),
                 "budget_exceeded_reason": report.budget_exceeded_reason,
                 "rejudged_after_appeal": rejudged_after_appeal,
                 "workspace_changed_during_appeal": workspace_changed,
@@ -1505,6 +1807,14 @@ class SimpleCoordinator:
             raise AppealError(
                 f"ticket {ticket.id} has no criterion {dispute.criterion_id!r} to appeal"
             )
+        if any(d.id == dispute.id for d in self._disputes.get(ticket.id, [])):
+            # Dispute ids key fingerprints, snapshots, and log
+            # correlation; a second dispute reusing an id on the
+            # same ticket would alias the first one's records.
+            raise AppealError(
+                f"dispute id {dispute.id} is already filed on ticket {ticket.id}; "
+                "dispute ids must be unique per ticket"
+            )
         prior = [
             d
             for d in self._disputes.get(ticket.id, [])
@@ -1563,31 +1873,81 @@ class SimpleCoordinator:
         # would burn the criterion's one appeal).
         fingerprint = self._delivery_fingerprint(ticket)
         payload = dispute.public_dict(redact_evidence=criterion.is_hidden)
+        key = (ticket.id, dispute.id)
         self._disputes.setdefault(ticket.id, []).append(dispute)
-        self._fingerprints[dispute.id] = fingerprint
-        ledger = self._ledger(ticket, seed_result=True)
-        if ledger is not None and not ledger.status().ok:
-            reason = ledger.status().exceeded_reason or "budget exceeded"
-            self._close_dispute_budget(ticket, dispute, reason)
-            raise AppealError(
-                f"ticket {ticket.id}: budget already exceeded ({reason}); "
-                "appeal closed as budget_exceeded"
+        self._fingerprints[key] = fingerprint
+        self._dispute_snapshots[key] = self._dispute_snapshot(dispute)
+        try:
+            ledger = self._ledger(ticket, seed_result=True)
+            if ledger is not None and not ledger.status().ok:
+                reason = ledger.status().exceeded_reason or "budget exceeded"
+                self._close_dispute_budget(ticket, dispute, reason)
+                raise AppealError(
+                    f"ticket {ticket.id}: budget already exceeded ({reason}); "
+                    "appeal closed as budget_exceeded"
+                )
+            self._emit(
+                ticket,
+                EventType.APPEAL_FILED,
+                {
+                    **payload,
+                    "delivery_fingerprint": fingerprint,
+                    **self._budget_payload(ticket),
+                },
             )
-        self._emit(
-            ticket,
-            EventType.APPEAL_FILED,
-            {
-                **payload,
-                "delivery_fingerprint": fingerprint,
-                **self._budget_payload(ticket),
-            },
-        )
-        self._transition(
-            ticket,
-            TicketStatus.APPEALED,
-            note=f"appeal filed against criterion {dispute.criterion_id}",
-        )
+            self._transition(
+                ticket,
+                TicketStatus.APPEALED,
+                note=f"appeal filed against criterion {dispute.criterion_id}",
+            )
+        except AppealError:
+            raise
+        except Exception:
+            # Log write failed: unregister so the filing can be
+            # retried whole — a registered-but-unlogged dispute
+            # would burn the criterion's one appeal and fork
+            # state from the log. (The budget-close path above
+            # raises AppealError and keeps its registration: that
+            # dispute is closed, not retryable.)
+            self._disputes[ticket.id].remove(dispute)
+            self._fingerprints.pop(key, None)
+            self._dispute_snapshots.pop(key, None)
+            raise
         return dispute
+
+    @staticmethod
+    def _dispute_snapshot(dispute: AcceptanceDispute) -> tuple[str, str, str, str]:
+        return (
+            dispute.criterion_id,
+            ClaimType(dispute.claim_type).value,
+            RequestedRemedy(dispute.requested_remedy).value,
+            dispute.filed_by,
+        )
+
+    def _require_dispute_untampered(
+        self, ticket: Ticket, dispute: AcceptanceDispute
+    ) -> None:
+        """Refuse adjudication of a dispute mutated since filing.
+
+        The checklist has a freeze hash; the dispute gets the
+        equivalent: criterion, claim, remedy, and filer are
+        snapshotted at filing (or at log-restore adoption) and
+        any later change refuses instead of executing the
+        mutated request.
+        """
+        snapshot = self._dispute_snapshots.get((ticket.id, dispute.id))
+        if snapshot is None:
+            return
+        try:
+            current = self._dispute_snapshot(dispute)
+        except (ValueError, TypeError) as exc:
+            raise AppealError(f"invalid dispute field: {exc}") from exc
+        if current != snapshot:
+            raise AppealError(
+                f"dispute {dispute.id} was modified after filing "
+                "(criterion/claim/remedy/filer differ from the filed "
+                "record); refusing to adjudicate the mutated dispute"
+            )
 
     def _appeal_refusal_reason(
         self, ticket: Ticket, criterion: AcceptanceCriterion
@@ -1649,6 +2009,7 @@ class SimpleCoordinator:
         it closes the dispute as ``budget_exceeded``.
         """
         self._require_appealed(ticket, dispute)
+        self._require_dispute_untampered(ticket, dispute)
         self._require_intact_checklist(ticket, dispute)
         ledger = self._ledger(ticket, seed_result=True)
         if ledger is not None and not ledger.status().ok:
@@ -1678,7 +2039,7 @@ class SimpleCoordinator:
             else CheckStatus.FAIL
         )
         workspace_root = getattr(self.verifier, "workspace_root", Path.cwd())
-        filed_fingerprint = self._fingerprints.get(dispute.id)
+        filed_fingerprint = self._fingerprints.get((ticket.id, dispute.id))
         if filed_fingerprint is not None:
             dispute.workspace_changed_during_appeal = (
                 self._delivery_fingerprint(ticket) != filed_fingerprint
@@ -1710,25 +2071,31 @@ class SimpleCoordinator:
                 )
             except AppealError:
                 raise  # refusal (mutated checklist), not a crash
-            except Exception as exc:
+            except BaseException as exc:
                 # Charge reruns completed before the crash, close
                 # the dispute as error, recover the ticket to
                 # REJECTED — never stuck APPEALED — then propagate.
+                # BaseException included: an interrupt during
+                # machine review is recorded and recovered first.
                 reruns_done = getattr(exc, "reruns", None)
                 known = (
                     isinstance(reruns_done, int)
                     and not isinstance(reruns_done, bool)
                     and reruns_done >= 0
                 )
-                self._recover_from_crash(
-                    ticket,
-                    dispute,
-                    phase="machine_review",
-                    exc=exc,
-                    steps=reruns_done if known else 0,
-                    elapsed_seconds=time.monotonic() - started,
-                    metering_estimated=not known,
-                )
+                try:
+                    self._recover_from_crash(
+                        ticket,
+                        dispute,
+                        phase="machine_review",
+                        exc=exc,
+                        steps=reruns_done if known else 0,
+                        elapsed_seconds=time.monotonic() - started,
+                        metering_estimated=not known,
+                    )
+                except Exception:
+                    if isinstance(exc, Exception):
+                        raise
                 raise
         elapsed = time.monotonic() - started
         if filed_fingerprint is not None:
@@ -1737,7 +2104,7 @@ class SimpleCoordinator:
             # already decided whether the appellant changed the
             # delivery, and re-judgement must only flag changes
             # made after this point.
-            self._fingerprints[dispute.id] = self._delivery_fingerprint(ticket)
+            self._fingerprints[(ticket.id, dispute.id)] = self._delivery_fingerprint(ticket)
         dispute.machine_review_detail = review.detail
         dispute.rerun_statuses = review.rerun_statuses
         status = self._charge(ticket, steps=review.reruns, elapsed_seconds=elapsed)
@@ -1815,10 +2182,23 @@ class SimpleCoordinator:
         adjudicator usage is charged to the total account before
         the remedy is applied; tripping the budget closes the
         dispute as ``budget_exceeded`` without applying it.
+        Repeating a ``NEEDS_HUMAN`` ruling on a dispute already
+        awaiting a human is idempotent: no duplicate event, no
+        repeat charge.
         """
         self._require_appealed(ticket, dispute)
+        self._require_dispute_untampered(ticket, dispute)
         self._require_intact_checklist(ticket, dispute)
         self._validate_decision(ticket, dispute, decision, system=False)
+        if (
+            decision.outcome is AppealOutcome.NEEDS_HUMAN
+            and dispute.status is DisputeStatus.NEEDS_HUMAN
+        ):
+            # Idempotent re-escalation: already awaiting a human.
+            # No duplicate APPEAL_RESOLVED event, no repeat charge
+            # — repeating the ruling must not pollute the log or
+            # the budget account.
+            return None
         status = self._charge_decision_usage(ticket, dispute, decision)
         if status is not None and not status.ok:
             self._close_dispute_budget(
@@ -1853,18 +2233,23 @@ class SimpleCoordinator:
         started = time.monotonic()
         try:
             decision = adjudicator.adjudicate(ticket, dispute, review)
-        except Exception as exc:
-            # Adjudicator crash: charge measured elapsed (usage
-            # unknown, flagged estimated), close the dispute as
-            # error, recover the ticket to REJECTED, propagate.
-            self._recover_from_crash(
-                ticket,
-                dispute,
-                phase="adjudication",
-                exc=exc,
-                elapsed_seconds=time.monotonic() - started,
-                metering_estimated=True,
-            )
+        except BaseException as exc:
+            # Adjudicator crash (interrupt included): charge
+            # measured elapsed (usage unknown, flagged estimated),
+            # close the dispute as error, recover the ticket to
+            # REJECTED, propagate.
+            try:
+                self._recover_from_crash(
+                    ticket,
+                    dispute,
+                    phase="adjudication",
+                    exc=exc,
+                    elapsed_seconds=time.monotonic() - started,
+                    metering_estimated=True,
+                )
+            except Exception:
+                if isinstance(exc, Exception):
+                    raise
             raise
         elapsed = time.monotonic() - started
         if not isinstance(decision, AppealDecision):
@@ -1954,6 +2339,9 @@ class SimpleCoordinator:
                     if placeholder.adjudicator_id is not None:
                         dispute.adjudicator_id = placeholder.adjudicator_id
                     filed[index] = dispute
+                    self._dispute_snapshots[(ticket.id, dispute.id)] = (
+                        self._dispute_snapshot(dispute)
+                    )
                     break
             else:
                 raise AppealError("dispute was not filed through this coordinator")
@@ -2215,18 +2603,72 @@ class SimpleCoordinator:
         # Validate everything before mutating anything.
         criterion = self._validate_decision(ticket, dispute, decision, system=system)
         self._require_intact_checklist(ticket, dispute)
+        # Snapshot everything the branches below mutate, so a log
+        # write failure mid-application rolls state back to the
+        # pre-decision record instead of forking state from the
+        # log (dispute resolved in memory, unrecorded in the log,
+        # ticket stuck APPEALED with no retry path).
+        prior = (
+            dispute.status,
+            dispute.adjudicator_id,
+            dispute.rationale,
+            list(ticket.acceptance_criteria),
+            ticket.version,
+            ticket.frozen_checklist_hash,
+            set(self._quarantined.get(ticket.id, set())),
+            self._freeze_hashes.get(ticket.id),
+        )
+        # Rollback covers failures before the decision is
+        # committed to the log/re-judgement. Once re-judgement
+        # starts, its own crash recovery owns the state and the
+        # recorded decision must stand.
+        committed = {"done": False}
+        try:
+            return self._apply_decision_inner(
+                ticket, dispute, decision, criterion, committed
+            )
+        except Exception:
+            if committed["done"]:
+                raise
+            (
+                dispute.status,
+                dispute.adjudicator_id,
+                dispute.rationale,
+                ticket.acceptance_criteria,
+                ticket.version,
+                ticket.frozen_checklist_hash,
+                standing,
+                prior_freeze_hash,
+            ) = prior
+            self._quarantined[ticket.id] = standing
+            if prior_freeze_hash is None:
+                self._freeze_hashes.pop(ticket.id, None)
+            else:
+                self._freeze_hashes[ticket.id] = prior_freeze_hash
+            raise
+
+    def _apply_decision_inner(
+        self,
+        ticket: Ticket,
+        dispute: AcceptanceDispute,
+        decision: AppealDecision,
+        criterion: AcceptanceCriterion,
+        committed: dict,
+    ) -> VerificationReport | None:
         outcome = decision.outcome
         if outcome is AppealOutcome.NEEDS_HUMAN:
             dispute.adjudicator_id = decision.adjudicator_id
             dispute.rationale = decision.rationale
             dispute.status = DisputeStatus.NEEDS_HUMAN
             self._emit_appeal_resolved(ticket, dispute, decision, criterion)
+            committed["done"] = True
             return None
         if outcome is AppealOutcome.REJECTED:
             dispute.adjudicator_id = decision.adjudicator_id
             dispute.rationale = decision.rationale
             dispute.status = DisputeStatus.REJECTED
             self._emit_appeal_resolved(ticket, dispute, decision, criterion)
+            committed["done"] = True
             self._transition(
                 ticket, TicketStatus.REJECTED, note="appeal not upheld; rework required"
             )
@@ -2236,17 +2678,11 @@ class SimpleCoordinator:
             dispute.rationale = decision.rationale
             dispute.status = DisputeStatus.QUARANTINED
             self._quarantined.setdefault(ticket.id, set()).add(dispute.criterion_id)
-            self._emit(
-                ticket,
-                EventType.CRITERION_QUARANTINED,
-                {
-                    "criterion_id": dispute.criterion_id,
-                    "source": "appeal",
-                    "dispute_id": dispute.id,
-                    "version": ticket.version,
-                },
+            self._emit_quarantine(
+                ticket, criterion, source="appeal", dispute_id=dispute.id
             )
             self._emit_appeal_resolved(ticket, dispute, decision, criterion)
+            committed["done"] = True
             return self._rejudge(
                 ticket, dispute, note="appeal quarantined criterion; re-judged"
             )
@@ -2263,15 +2699,8 @@ class SimpleCoordinator:
             dispute.status = DisputeStatus.UPHELD
             if dispute.requested_remedy is RequestedRemedy.RERUN_AND_QUARANTINE:
                 self._quarantined.setdefault(ticket.id, set()).add(criterion.id)
-                self._emit(
-                    ticket,
-                    EventType.CRITERION_QUARANTINED,
-                    {
-                        "criterion_id": criterion.id,
-                        "source": "appeal_upheld",
-                        "dispute_id": dispute.id,
-                        "version": ticket.version,
-                    },
+                self._emit_quarantine(
+                    ticket, criterion, source="appeal_upheld", dispute_id=dispute.id
                 )
             self._emit(
                 ticket,
@@ -2288,6 +2717,7 @@ class SimpleCoordinator:
             self._emit_appeal_resolved(
                 ticket, dispute, decision, criterion, old_hash=old_hash
             )
+            committed["done"] = True
             return self._rejudge(
                 ticket,
                 dispute,

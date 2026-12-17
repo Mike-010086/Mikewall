@@ -3,7 +3,11 @@
 A tool is anything with a name, a JSON-schema description the model
 can read, and a ``run`` method. Tools fail by raising
 :class:`ToolError`; the worker feeds that error back to the model so
-it can self-correct instead of crashing the whole ticket.
+it can self-correct instead of crashing the whole ticket. Any
+other exception escaping a tool is converted to ``ToolError`` by
+the registry for the same reason — a buggy tool is an observation
+for the model, not a ticket crash. (``BaseException`` such as
+``KeyboardInterrupt`` is never converted.)
 
 Permission tiers (read-only vs. side-effecting vs. dangerous) arrive
 with the approval gate in M3; the registry is where they will attach.
@@ -84,19 +88,37 @@ class ToolRegistry:
         """Run one tool by name.
 
         Raises:
-            ToolError: unknown tool, bad arguments, or the tool itself
-                reported a failure. Always safe to show to the model.
+            ToolError: unknown tool, bad arguments, the tool itself
+                reported a failure, the tool raised an unexpected
+                exception, or it returned a non-string result.
+                Always safe to show to the model; the original
+                exception is chained for operator-side debugging.
         """
         tool = self._tools.get(name)
         if tool is None:
             known = ", ".join(sorted(self._tools)) or "(none)"
             raise ToolError(f"unknown tool {name!r}; available tools: {known}")
         try:
-            return tool.run(**arguments)
+            result = tool.run(**arguments)
         except ToolError:
             raise
         except TypeError as exc:
             raise ToolError(f"bad arguments for tool {name!r}: {exc}") from exc
+        except Exception as exc:
+            # Unexpected tool failure (ValueError, OverflowError,
+            # RecursionError, ...): feed it back as an observation
+            # instead of crashing the worker loop. The message is
+            # capped so a verbose exception cannot flood the prompt.
+            detail = f"{type(exc).__name__}: {exc}"
+            if len(detail) > 500:
+                detail = detail[:500] + "...[truncated]"
+            raise ToolError(f"tool {name!r} failed: {detail}") from exc
+        if not isinstance(result, str):
+            raise ToolError(
+                f"tool {name!r} returned a non-string result "
+                f"({type(result).__name__}); tools must return text"
+            )
+        return result
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools

@@ -205,9 +205,10 @@ class AcceptanceDispute:
             self.status = DisputeStatus(self.status)
         except (ValueError, TypeError) as exc:
             raise AppealError(f"invalid dispute field: {exc}") from exc
-        for name in ("ticket_id", "criterion_id", "evidence", "filed_by"):
-            if not str(getattr(self, name)).strip():
-                raise AppealError(f"dispute {name} must not be empty")
+        for name in ("ticket_id", "criterion_id", "evidence", "filed_by", "id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise AppealError(f"dispute {name} must be a non-empty string")
 
     @property
     def outcome(self) -> AppealOutcome | None:
@@ -534,8 +535,12 @@ def machine_review(
     right, and must never be laundered into an upheld appeal or
     a re-frozen version.
     """
-    if rerun_count < 1:
-        raise AppealError("machine review rerun_count must be at least 1")
+    if (
+        not isinstance(rerun_count, int)
+        or isinstance(rerun_count, bool)
+        or rerun_count < 1
+    ):
+        raise AppealError("machine review rerun_count must be an int >= 1")
     if (
         ticket.frozen_checklist_hash is not None
         and checklist_hash(ticket) != ticket.frozen_checklist_hash

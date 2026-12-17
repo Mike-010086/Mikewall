@@ -13,6 +13,13 @@ step budget runs out. Design choices worth noting:
   self-correct within the same ticket.
 - The loop is bounded (``max_steps``) and every step is recorded in
   the result, which is what makes runs auditable after the fact.
+  Tool calls are bounded per step too
+  (``max_tool_calls_per_step``, default 32): ``max_steps`` alone
+  counts LLM calls, so one response carrying thousands of tool
+  calls would otherwise execute them all inside a single step.
+  An over-limit batch executes *none* of its calls and ends the
+  run as a failed submission — fail closed, never a silent
+  truncation the model could mistake for full execution.
 - If the ticket declares a :class:`~mikewall.core.budget.Budget`,
   steps/tokens/elapsed time are metered at every LLM-call
   boundary. Crossing any limit trips the circuit breaker: the
@@ -28,9 +35,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from mikewall.core.budget import BudgetMeter, BudgetStatus
-from mikewall.core.llm import LLMClient, Message, Usage
+from mikewall.core.llm import LLMClient, LLMResponse, Message, Usage
 from mikewall.core.ticket import Ticket, TicketResult, TicketStatus
 from mikewall.tools.base import ToolError, ToolRegistry
+
+#: Default cap on tool calls executed from a single LLM response.
+#: Generous for legitimate parallel calls, small enough that one
+#: runaway/malicious response cannot fan out unbounded side
+#: effects inside one budgeted step. Total tool executions in a
+#: run are therefore bounded by ``max_steps *`` this cap.
+DEFAULT_MAX_TOOL_CALLS_PER_STEP = 32
 
 _SYSTEM_PROMPT = """\
 You are a worker agent executing exactly one ticket.
@@ -82,6 +96,45 @@ class WorkerRun:
     trace: list[StepRecord] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     budget_status: BudgetStatus | None = None
+    # True when a provider reported invalid (negative/non-int)
+    # token counts that were clamped to 0: ``usage`` is then a
+    # lower bound, mirroring BudgetUsage.metering_estimated.
+    metering_estimated: bool = False
+
+
+def _normalized_content(response: LLMResponse) -> str:
+    """Model text as a string; ``None``/non-str becomes ``""``.
+
+    Providers legitimately return ``content=None`` alongside tool
+    calls, and a broken client may return other types. Downstream
+    (trace, ticket result, verifier ``contains`` checks) assumes
+    ``str``; an empty string fails those checks closed instead of
+    crashing the run with ``TypeError``.
+    """
+    content = getattr(response, "content", "")
+    return content if isinstance(content, str) else ""
+
+
+def _normalized_usage(response: LLMResponse) -> tuple[int, int, bool]:
+    """(prompt, completion, estimated) with invalid counts clamped.
+
+    A provider reporting negative, float, bool, or non-int token
+    counts is broken: each invalid dimension counts as 0 (the step
+    charge still bounds the loop) and flags the metering as
+    estimated, rather than crashing the run or letting a negative
+    total reach ``WorkerRun.usage`` / budget reports.
+    """
+    usage = getattr(response, "usage", None)
+    counts: list[int] = []
+    estimated = False
+    for name in ("prompt_tokens", "completion_tokens"):
+        value = getattr(usage, name, 0)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            counts.append(value)
+        else:
+            counts.append(0)
+            estimated = True
+    return counts[0], counts[1], estimated
 
 
 class Worker:
@@ -93,12 +146,22 @@ class Worker:
         tools: ToolRegistry | None = None,
         max_steps: int = 8,
         clock: Callable[[], float] = time.monotonic,
+        max_tool_calls_per_step: int = DEFAULT_MAX_TOOL_CALLS_PER_STEP,
     ) -> None:
-        if max_steps < 1:
-            raise ValueError("max_steps must be at least 1")
+        if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
+        if (
+            not isinstance(max_tool_calls_per_step, int)
+            or isinstance(max_tool_calls_per_step, bool)
+            or max_tool_calls_per_step < 1
+        ):
+            raise ValueError("max_tool_calls_per_step must be a positive integer")
         self.llm = llm
-        self.tools = tools or ToolRegistry()
+        # Not ``tools or ...``: an empty registry is falsy via
+        # __len__, and a custom empty registry must not be swapped.
+        self.tools = tools if tools is not None else ToolRegistry()
         self.max_steps = max_steps
+        self.max_tool_calls_per_step = max_tool_calls_per_step
         self._clock = clock
 
     def run(self, ticket: Ticket) -> WorkerRun:
@@ -111,6 +174,7 @@ class Worker:
         trace: list[StepRecord] = []
         tool_calls_made: list[str] = []
         prompt_tokens = completion_tokens = 0
+        metering_estimated = False
         meter = (
             BudgetMeter(ticket.budget, clock=self._clock) if ticket.budget is not None else None
         )
@@ -139,6 +203,7 @@ class Worker:
                 trace=trace,
                 usage=Usage(prompt_tokens, completion_tokens),
                 budget_status=status,
+                metering_estimated=metering_estimated,
             )
 
         for step in range(1, self.max_steps + 1):
@@ -147,16 +212,16 @@ class Worker:
             if tripped is not None:
                 return tripped
             response = self.llm.complete(messages, tools=self.tools.schemas())
-            prompt_tokens += response.usage.prompt_tokens
-            completion_tokens += response.usage.completion_tokens
+            content = _normalized_content(response)
+            prompt_delta, completion_delta, usage_estimated = _normalized_usage(response)
+            metering_estimated = metering_estimated or usage_estimated
+            prompt_tokens += prompt_delta
+            completion_tokens += completion_delta
             if meter is not None:
-                # A provider reporting negative usage is broken;
-                # clamp to zero rather than crashing the run (the
-                # step charge still bounds the loop).
                 meter.charge(
                     steps=1,
-                    tokens=max(0, response.usage.prompt_tokens)
-                    + max(0, response.usage.completion_tokens),
+                    tokens=prompt_delta + completion_delta,
+                    metering_estimated=usage_estimated,
                 )
                 # Checked before the answer is accepted: the call
                 # that busts the budget does not get to deliver.
@@ -164,10 +229,11 @@ class Worker:
                 if tripped is not None:
                     return tripped
 
-            if not response.tool_calls:
-                trace.append(StepRecord(kind="final", detail=response.content))
+            tool_calls = tuple(getattr(response, "tool_calls", None) or ())
+            if not tool_calls:
+                trace.append(StepRecord(kind="final", detail=content))
                 result = TicketResult(
-                    output=response.content,
+                    output=content,
                     succeeded=True,
                     steps=step,
                     tool_calls=tool_calls_made,
@@ -179,18 +245,73 @@ class Worker:
                     trace=trace,
                     usage=Usage(prompt_tokens, completion_tokens),
                     budget_status=meter.status() if meter is not None else None,
+                    metering_estimated=metering_estimated,
+                )
+
+            if len(tool_calls) > self.max_tool_calls_per_step:
+                # Fail closed: execute none of the batch. Running
+                # the first N would still fan out side effects from
+                # a response that broke the declared bound, and
+                # silently dropping the rest could let the model
+                # proceed as if every call ran. The run ends as a
+                # failed submission (handed to the verifier like
+                # step exhaustion); raising the cap is the
+                # operator's explicit choice.
+                error = (
+                    f"tool call limit exceeded: one step requested "
+                    f"{len(tool_calls)} tool calls (limit "
+                    f"{self.max_tool_calls_per_step}); no tool calls "
+                    f"from this step were executed"
+                )
+                trace.append(StepRecord(kind="tool_call_limit", detail=error))
+                result = TicketResult(
+                    output="",
+                    succeeded=False,
+                    error=error,
+                    steps=step,
+                    tool_calls=tool_calls_made,
+                )
+                ticket.result = result
+                ticket.transition(
+                    TicketStatus.SUBMITTED,
+                    note="worker gave up: tool call limit exceeded",
+                )
+                return WorkerRun(
+                    result=result,
+                    trace=trace,
+                    usage=Usage(prompt_tokens, completion_tokens),
+                    budget_status=meter.status() if meter is not None else None,
+                    metering_estimated=metering_estimated,
                 )
 
             messages.append(
-                Message(role="assistant", content=response.content, tool_calls=response.tool_calls)
+                Message(role="assistant", content=content, tool_calls=tool_calls)
             )
-            for call in response.tool_calls:
+            for call in tool_calls:
                 tool_calls_made.append(call.name)
                 trace.append(StepRecord(kind="tool_call", detail=f"{call.name}({call.arguments})"))
                 try:
                     observation = self.tools.execute(call.name, call.arguments)
-                except ToolError as exc:
-                    observation = f"ERROR: {exc}"
+                except Exception as exc:
+                    # Tool failures are observations, not crashes —
+                    # including unexpected exception types from a
+                    # tool or a custom registry, not just ToolError.
+                    # BaseException (KeyboardInterrupt/SystemExit)
+                    # still propagates. The message is capped so a
+                    # verbose exception cannot flood the next prompt.
+                    if isinstance(exc, ToolError):
+                        # Preserve the established observation format.
+                        observation = f"ERROR: {exc}"
+                    else:
+                        detail = f"{type(exc).__name__}: {exc}"
+                        if len(detail) > 500:
+                            detail = detail[:500] + "...[truncated]"
+                        observation = f"ERROR: {detail}"
+                if not isinstance(observation, str):
+                    observation = (
+                        f"ERROR: tool {call.name!r} returned a non-string "
+                        f"result ({type(observation).__name__})"
+                    )
                 trace.append(StepRecord(kind="tool_result", detail=observation))
                 messages.append(
                     Message(
@@ -222,4 +343,5 @@ class Worker:
             trace=trace,
             usage=Usage(prompt_tokens, completion_tokens),
             budget_status=meter.status() if meter is not None else None,
+            metering_estimated=metering_estimated,
         )

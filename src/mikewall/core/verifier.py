@@ -47,6 +47,13 @@ does not pass, and the coordinator closes the ticket as
 ``BUDGET_EXCEEDED``. The coordinator's cumulative ledger is
 authoritative across rework rounds and appeals; the verifier's
 own charge here is the single-round view for standalone use.
+That standalone charge covers step executions *and* the measured
+elapsed time of the verification pass itself, compared against
+``max_seconds``. It does **not** cover ``max_tokens``: no token
+count reaches the verifier (``TicketResult`` carries none), so a
+standalone report cannot trip a token limit — token accounting
+exists only in the worker/coordinator ledger, and standalone
+users must not read a passing report as token-budget evidence.
 
 Hidden criteria are judged like any other, but worker-facing
 feedback aggregates them to a single count of not-passed items:
@@ -59,13 +66,15 @@ for audit once the ticket is closed.
 from __future__ import annotations
 
 import hashlib
+import math
 import secrets
-from collections.abc import Collection
+import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from mikewall.core.budget import BudgetMeter
+from mikewall.core.budget import BudgetLedger
 from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.ticket import AcceptanceCriterion, Ticket
 from mikewall.errors import MikewallError
@@ -289,6 +298,14 @@ class RuleBasedVerifier:
     overall) until an LLM/human verifier is plugged in —
     deliberately strict, so checklists get written in checkable
     form.
+
+    Standalone budget view: check executions are charged as steps
+    and this pass's measured elapsed time is charged against
+    ``max_seconds``. ``max_tokens`` is *not* covered standalone —
+    no token count reaches the verifier; only the coordinator's
+    cumulative ledger accounts tokens (see module docstring).
+    ``clock`` is injectable so tests can drive the elapsed charge
+    deterministically instead of sleeping.
     """
 
     def __init__(
@@ -296,6 +313,7 @@ class RuleBasedVerifier:
         workspace_root: str | Path | None = None,
         *,
         verifier_id: str = "rule-based-verifier",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.workspace_root = Path(workspace_root) if workspace_root else Path.cwd()
         # Declared identity, so the appeal channel can refuse an
@@ -303,10 +321,15 @@ class RuleBasedVerifier:
         # declared-id check, not proof of independence: the
         # operator must not wrap the verifier as adjudicator.
         self.verifier_id = verifier_id
+        self._clock = clock
 
     def verify(self, ticket: Ticket) -> VerificationReport:
+        started_at = self._clock()
         result = ticket.result
-        output = result.output if result is not None else ""
+        # A custom worker may submit output=None / non-str; checks
+        # assume str, and "" fails them closed instead of crashing.
+        raw_output = result.output if result is not None else ""
+        output = raw_output if isinstance(raw_output, str) else ""
         if result is None:
             note = "ticket has no submitted result"
         elif not result.succeeded:
@@ -336,7 +359,15 @@ class RuleBasedVerifier:
                 )
             )
         rerun_count = sum(v.reruns for v in verdicts)
-        budget_exceeded_reason = self._charge_executions(ticket, executions)
+        elapsed = self._clock() - started_at
+        if not math.isfinite(elapsed):
+            # Broken clock: fail closed against max_seconds rather
+            # than letting NaN compare as "within budget". Use a
+            # huge finite sentinel (the ledger rejects inf/NaN).
+            elapsed = 1e308
+        budget_exceeded_reason = self._charge_executions(
+            ticket, executions, elapsed_seconds=max(0.0, elapsed)
+        )
         return VerificationReport(
             verdicts=verdicts,
             rerun_count=rerun_count,
@@ -345,21 +376,27 @@ class RuleBasedVerifier:
         )
 
     @staticmethod
-    def _charge_executions(ticket: Ticket, executions: int) -> str | None:
-        """Charge check executions to the ticket step budget.
+    def _charge_executions(
+        ticket: Ticket, executions: int, *, elapsed_seconds: float = 0.0
+    ) -> str | None:
+        """Charge verification consumption to the ticket budget.
 
         Every execution (first runs and reruns) is verifier-side
-        consumption on top of the worker's steps; charging them
-        here means verification cannot bypass the budget circuit
-        breaker. This is the single-round view: the coordinator's
-        cumulative ledger additionally counts earlier rounds and
-        appeals and is authoritative when both are present.
-        Returns the trip reason, or None when within budget / no
-        budget declared.
+        step consumption on top of the worker's steps, and
+        ``elapsed_seconds`` is this pass's measured duration,
+        charged against ``max_seconds`` — a slow verification
+        cannot bypass the time circuit breaker standalone.
+        ``max_tokens`` is not charged: no token count reaches the
+        verifier (see module docstring), so this view never trips
+        a token limit. This is the single-round view: the
+        coordinator's cumulative ledger additionally counts earlier
+        rounds, worker tokens/time, and appeals, and is
+        authoritative when both are present. Returns the trip
+        reason, or None when within budget / no budget declared.
         """
-        if ticket.budget is None or executions == 0:
+        if ticket.budget is None:
             return None
-        meter = BudgetMeter(ticket.budget)
+        ledger = BudgetLedger(ticket.budget)
         # One-step invocation floor, matching the coordinator and
         # the baselines: a submitted result reporting 0/invalid
         # steps still cost an invocation. No result at all means
@@ -370,5 +407,8 @@ class RuleBasedVerifier:
             raw = ticket.result.steps
             valid = isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1
             worker_steps = raw if valid else 1
-        status = meter.charge(steps=worker_steps + executions)
+        status = ledger.charge(
+            steps=worker_steps + executions,
+            elapsed_seconds=elapsed_seconds,
+        )
         return None if status.ok else status.exceeded_reason

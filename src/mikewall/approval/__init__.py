@@ -19,8 +19,16 @@ Fail-closed rules, no exceptions:
   approver return value, and an audit-log write failure all mean the
   tool does not run. The worker receives an :class:`ApprovalDenied`
   (a ``ToolError``) as its observation and can self-correct or stop.
+  Only ``approved is True`` (the actual bool) releases a call:
+  truthy stand-ins such as ``"false"`` or ``1`` — e.g. an approver
+  forwarding external JSON unchecked — are invalid verdicts.
 - Approval is per call. Approving one dangerous call approves
   nothing else; the next call asks again.
+- The gated registry deep-copies ("freezes") dangerous-call
+  arguments before asking and executes the frozen copy, so
+  mutating the original dict during/after approval cannot change
+  what runs from what was approved. Arguments that cannot be
+  deep-copied are denied rather than executed unfrozen.
 
 Presentation honesty: the sanitized presentation truncates long
 strings, deep nesting, and oversized containers, and redacts
@@ -46,9 +54,11 @@ the gate enforces the declaration, it cannot audit it.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -179,7 +189,14 @@ class ApprovalRecord:
 # non-alphanumerics and camelCase humps), so "api_key", "apiKey",
 # "x-otp-code" and "client_secret" redact while "keyboard_layout",
 # "author" and "monkey" do not. Strong words also match as
-# substrings of a component ("mypasswordfield", "accesstoken").
+# substrings of a component ("mypasswordfield", "accesstoken",
+# "sessionid", "userpass", "pincode"). "pass"/"pin"/"session" as
+# substrings deliberately over-redact lookalikes such as
+# "passenger"/"shipping": a needlessly redacted presentation value
+# costs the approver one question, a leaked credential costs more.
+# Keys are normalized before matching (NFKC, homoglyph folding,
+# format-character stripping, common leetspeak) so a Cyrillic
+# "pаssword" or "pa55word" cannot slip past the ASCII word list.
 _SECRET_COMPONENTS = frozenset(
     {
         "auth",
@@ -190,9 +207,11 @@ _SECRET_COMPONENTS = frozenset(
         "credentials",
         "key",
         "otp",
+        "pass",
         "passwd",
         "password",
         "passphrase",
+        "pin",
         "private",
         "pwd",
         "secret",
@@ -207,13 +226,32 @@ _SECRET_SUBSTRINGS = (
     "bearer",
     "cookie",
     "credential",
+    "pass",
     "passwd",
     "password",
     "passphrase",
+    "pin",
     "privatekey",
     "secret",
+    "session",
     "signature",
     "token",
+)
+# Cyrillic/Greek/Armenian letters that render like Latin ones.
+# Applied only to the matching copy of a key, never to the
+# presented key text. Best-effort: the homoglyph space is large,
+# this covers the common single-script substitutions.
+_HOMOGLYPHS = str.maketrans(
+    {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+        "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+        "к": "k", "м": "m", "н": "h", "т": "t", "в": "b", "г": "r",
+        "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k", "μ": "u",
+        "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x",
+        "ω": "w", "օ": "o", "ս": "u", "ա": "a", "ե": "e",
+        # Common leetspeak substitutions in credential key names.
+        "@": "a", "0": "o", "1": "i", "3": "e", "5": "s", "$": "s",
+    }
 )
 _MAX_STRING = 200
 _MAX_ITEMS = 32
@@ -225,16 +263,41 @@ _FULL_MAX_DEPTH = 64
 _REDACTED = "***redacted***"
 
 
+def _normalize_key(key: str) -> str:
+    """Fold a key name to the ASCII form secret matching expects.
+
+    NFKC folds fullwidth/compatibility forms; format characters
+    (zero-width, BiDi controls) are dropped so they cannot split
+    a secret word; homoglyphs and common leetspeak map to Latin.
+    """
+    folded = unicodedata.normalize("NFKC", key).lower()
+    folded = "".join(
+        char for char in folded if unicodedata.category(char) != "Cf"
+    )
+    return folded.translate(_HOMOGLYPHS)
+
+
 def _is_secret_key(key: str) -> bool:
+    normalized = _normalize_key(key)
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    for component in re.split(r"[^A-Za-z0-9]+", spaced.lower()):
+    # Components come from the original key (camelCase humps);
+    # normalize each so homoglyph components match too.
+    for raw_component in re.split(r"[^\w]+", spaced.replace("_", " ")):
+        component = _normalize_key(raw_component)
+        component = re.sub(r"[^a-z0-9]+", "", component)
         if not component:
             continue
         if component in _SECRET_COMPONENTS:
             return True
         if any(word in component for word in _SECRET_SUBSTRINGS):
             return True
-    return False
+    # Separator-split spellings ("p-a-s-s", "pass word"): check the
+    # joined alphanumeric form against the substring list. Only
+    # substrings, not components, so "keyboard"/"author"/"monkey"
+    # (joined forms contain key/auth but no listed substring)
+    # stay unredacted.
+    joined = re.sub(r"[^a-z0-9]+", "", normalized)
+    return any(word in joined for word in _SECRET_SUBSTRINGS)
 
 
 # Secret-looking values embedded in ordinary strings. Conservative:
@@ -253,11 +316,28 @@ _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), _REDACTED),
     # URL userinfo password: scheme://user:pass@host
     (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1" + _REDACTED + r"\2"),
+    # JWTs: three base64url segments. The header segment almost
+    # always starts "eyJ" (base64url for '{"'), which catches even
+    # short-segment tokens the long-blob rule below misses; the
+    # generic long three-segment form catches non-standard headers.
+    (
+        re.compile(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+        ),
+        _REDACTED,
+    ),
+    (
+        re.compile(
+            r"\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+        ),
+        _REDACTED,
+    ),
     # Query / key=value / "key": "value" forms.
     (
         re.compile(
             r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|"
-            r"password|passwd|pwd|auth|signature|otp|private[_-]?key|key)"
+            r"password|passwd|passphrase|pass|pwd|pin|session(?:[_-]?id)?|"
+            r"auth|signature|otp|private[_-]?key|key)"
             r"([\"']?\s*[=:]\s*[\"']?)[^\s&;,\"']+"
         ),
         r"\1\2" + _REDACTED,
@@ -288,8 +368,13 @@ def _escape_controls(text: str) -> str:
 
     A parameter containing newlines or terminal escapes could spoof
     extra lines in an approver prompt ("...\nApproved by admin") or
-    repaint a terminal. Escaping makes the presentation inert: what
-    the approver reads is data, never formatting.
+    repaint a terminal. Unicode format controls are escaped too:
+    BiDi overrides/isolates (U+202A-202E, U+2066-2069) can visually
+    reorder the presented text so the approver reads a different
+    recipient/amount than the bytes carry, and zero-width / mark
+    characters (U+200B-200F, U+061C, U+00AD, U+FEFF) can hide or
+    split visible words. Escaping makes the presentation inert:
+    what the approver reads is data, never formatting.
     """
     out: list[str] = []
     for char in text:
@@ -300,8 +385,15 @@ def _escape_controls(text: str) -> str:
             out.append("\\r")
         elif char == "\t":
             out.append("\\t")
-        elif code < 0x20 or code == 0x7F:
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
+        elif (
+            code in (0x00AD, 0x061C, 0x180E, 0xFEFF)
+            or 0x200B <= code <= 0x200F
+            or 0x2028 <= code <= 0x202E
+            or 0x2060 <= code <= 0x2069
+        ):
+            out.append(f"\\u{code:04x}")
         else:
             out.append(char)
     return "".join(out)
@@ -474,9 +566,12 @@ class ApprovalGate:
         ticket_id: Required when ``event_log`` is given (events are
             per-ticket); also stamped on requests.
         timeout_seconds: How long to wait for the approver before
-            denying. ``None`` (default) blocks until the approver
-            answers — still fail-closed, since the tool cannot run
-            meanwhile — which suits a human who may take minutes.
+            denying; must be a positive finite number (NaN/inf/
+            non-positive/non-numeric values raise ``ValueError`` at
+            construction, like other gate configuration). ``None``
+            (default) blocks until the approver answers — still
+            fail-closed, since the tool cannot run meanwhile —
+            which suits a human who may take minutes.
             With a timeout, the approver runs on a daemon thread; on
             expiry the call is denied and the thread is abandoned
             (it cannot be killed safely), so a hung approver leaks
@@ -500,9 +595,20 @@ class ApprovalGate:
     ) -> None:
         if event_log is not None and not ticket_id:
             raise ValueError("ticket_id is required when event_log is given")
-        if timeout_seconds is not None and timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be positive")
-        if max_records is not None and max_records <= 0:
+        if timeout_seconds is not None and (
+            not isinstance(timeout_seconds, (int, float))
+            or isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "timeout_seconds must be a positive finite number or None"
+            )
+        if max_records is not None and (
+            not isinstance(max_records, int)
+            or isinstance(max_records, bool)
+            or max_records <= 0
+        ):
             raise ValueError("max_records must be positive")
         self._approver = approver
         self._event_log = event_log
@@ -515,6 +621,11 @@ class ApprovalGate:
         self, tool_name: str, tier: PermissionTier, arguments: Mapping[str, Any]
     ) -> ApprovalRequest:
         """Ask for approval; return the request if approved.
+
+        Direct callers must execute a deep copy frozen *before*
+        this call (as :class:`GatedToolRegistry` does); the gate
+        cannot stop a caller from mutating its own dict afterwards
+        and running something other than what was approved.
 
         Raises:
             ApprovalDenied: denied, approver error/timeout/invalid
@@ -550,7 +661,7 @@ class ApprovalGate:
             self._record(request, ApprovalDecision.deny(reason), "audit_failure")
             raise ApprovalDenied(tool_name, request.request_id, reason) from exc
         self._record(request, decision, source)
-        if not decision.approved:
+        if decision.approved is not True:
             raise ApprovalDenied(
                 tool_name, request.request_id, decision.reason or "denied by approver"
             )
@@ -587,7 +698,21 @@ class ApprovalGate:
                 "approver_error",
             )
         if isinstance(verdict, ApprovalDecision):
-            return verdict, "approver"
+            # Only the actual bools are verdicts. A truthy stand-in
+            # ("false", 1, ...) is how an approver forwarding
+            # unchecked external JSON would accidentally release a
+            # dangerous call, so it is an invalid verdict: deny.
+            if verdict.approved is True or verdict.approved is False:
+                reason = verdict.reason if isinstance(verdict.reason, str) else ""
+                return ApprovalDecision(approved=verdict.approved, reason=reason), "approver"
+            return (
+                ApprovalDecision.deny(
+                    "approver returned ApprovalDecision with non-bool "
+                    f"approved={type(verdict.approved).__name__}; "
+                    "only approved=True releases a call"
+                ),
+                "invalid_decision",
+            )
         if isinstance(verdict, bool):
             return ApprovalDecision(approved=verdict), "approver"
         return (
@@ -716,7 +841,24 @@ class GatedToolRegistry(ToolRegistry):
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         if name in self and self.tier_of(name) is PermissionTier.DANGEROUS:
+            # Freeze first: deep-copy the arguments before asking,
+            # present/approve the frozen copy, and execute a copy
+            # of it. Mutating the caller's dict during approval
+            # (approver callback, concurrent thread) or the tool
+            # mutating its kwargs therefore cannot change what was
+            # approved or leak back to the caller. Uncopyable
+            # arguments are denied, never executed unfrozen.
+            try:
+                frozen = copy.deepcopy(arguments)
+            except Exception as exc:
+                raise ApprovalDenied(
+                    name,
+                    "unfrozen-arguments",
+                    f"arguments could not be frozen for approval "
+                    f"({type(exc).__name__}); refusing to execute unfrozen",
+                ) from exc
             # Raises ApprovalDenied (a ToolError) unless approved;
             # only then does the tool run, exactly once.
-            self._gate.authorize(name, PermissionTier.DANGEROUS, arguments)
+            self._gate.authorize(name, PermissionTier.DANGEROUS, frozen)
+            return super().execute(name, copy.deepcopy(frozen))
         return super().execute(name, arguments)

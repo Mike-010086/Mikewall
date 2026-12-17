@@ -10,6 +10,7 @@ calculator into a code-execution channel.
 from __future__ import annotations
 
 import ast
+import math
 import operator
 from typing import Any
 
@@ -32,6 +33,8 @@ _UNARY_OPS = {
 
 #: Guard against absurd exponents (e.g. 10**10**10) hanging the worker.
 _MAX_EXPONENT = 1000
+#: Guard against parser/evaluator recursion on huge expressions.
+_MAX_EXPRESSION_CHARS = 1000
 
 
 def _evaluate(node: ast.AST) -> float:
@@ -45,9 +48,14 @@ def _evaluate(node: ast.AST) -> float:
         if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
             raise ToolError(f"exponent too large (limit {_MAX_EXPONENT})")
         try:
-            return _BINARY_OPS[type(node.op)](left, right)
+            result = _BINARY_OPS[type(node.op)](left, right)
         except ZeroDivisionError as exc:
             raise ToolError("division by zero") from exc
+        except (OverflowError, ValueError) as exc:
+            raise ToolError(f"arithmetic overflow: {exc}") from exc
+        if not math.isfinite(result):
+            raise ToolError("arithmetic overflow: result is not finite")
+        return result
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
         return _UNARY_OPS[type(node.op)](_evaluate(node.operand))
     raise ToolError(f"unsupported expression element: {type(node).__name__}")
@@ -76,11 +84,22 @@ class CalculatorTool(BaseTool):
         expression = kwargs.get("expression")
         if not isinstance(expression, str) or not expression.strip():
             raise ToolError("calculator requires a non-empty 'expression' string")
+        if len(expression) > _MAX_EXPRESSION_CHARS:
+            raise ToolError(
+                f"expression too long ({len(expression)} chars, "
+                f"limit {_MAX_EXPRESSION_CHARS})"
+            )
         try:
             tree = ast.parse(expression, mode="eval")
+            value = _evaluate(tree)
         except SyntaxError as exc:
             raise ToolError(f"could not parse expression {expression!r}: {exc.msg}") from exc
-        value = _evaluate(tree)
+        except RecursionError as exc:
+            raise ToolError("expression nested too deeply") from exc
+        except (OverflowError, ValueError) as exc:
+            raise ToolError(f"arithmetic overflow: {exc}") from exc
+        if not math.isfinite(value):
+            raise ToolError("arithmetic overflow: result is not finite")
         # Present integral results without a trailing ".0" so downstream
         # substring checks and humans both see the natural form.
         return str(int(value)) if value == int(value) else repr(value)

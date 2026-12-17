@@ -43,12 +43,24 @@ from mikewall.core.budget import Budget, BudgetLedger, BudgetMeter, BudgetStatus
 from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.coordinator import SimpleCoordinator, TicketOutcome
 from mikewall.core.events import EventLog, EventType, replay
+from mikewall.core.report import (
+    AcceptanceReport,
+    acceptance_report,
+    build_acceptance_report,
+    render_acceptance_report,
+)
 from mikewall.core.staging import (
     StagedWorkspace,
     StagingError,
     discard,
     promote,
     stage_workspace,
+)
+from mikewall.core.supervise import (
+    CheckSpecError,
+    SuperviseResult,
+    parse_checks,
+    supervise,
 )
 from mikewall.core.ticket import (
     AcceptanceCriterion,
@@ -118,4 +130,12 @@ __all__ = [
     "__version__",
     "replay",
     "run_check",
+    "AcceptanceReport",
+    "acceptance_report",
+    "build_acceptance_report",
+    "render_acceptance_report",
+    "CheckSpecError",
+    "SuperviseResult",
+    "parse_checks",
+    "supervise",
 ]

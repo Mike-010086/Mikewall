@@ -16,6 +16,7 @@ protocol. Two implementations ship in M1:
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -147,10 +148,30 @@ class OpenAICompatibleClient:
         api_key_env: str = "MIKEWALL_LLM_API_KEY",
         timeout: float = 60.0,
     ) -> None:
+        # Validate at construction: a non-finite or non-positive
+        # timeout otherwise surfaces mid-request as a bare
+        # OverflowError/ValueError or a misleading JSON error,
+        # and timeout=inf would hang forever on a stuck endpoint.
+        for name, value in (
+            ("model", model),
+            ("base_url", base_url),
+            ("api_key_env", api_key_env),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"LLM client {name} must be a non-empty string")
+        if (
+            not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(
+                f"LLM client timeout must be a positive finite number, got {timeout!r}"
+            )
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
-        self.timeout = timeout
+        self.timeout = float(timeout)
 
     def _build_payload(
         self,

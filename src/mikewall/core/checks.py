@@ -103,9 +103,15 @@ check that then runs is weaker than the checklist author wrote.
 Vacuous checks fail closed the same way: an empty ``contains``,
 non-finite numeric bounds/tolerances/aggregates (``nan``/``inf``
 make ``ne``/``approx`` comparisons trivially true), an empty JSON
-schema, and ``csv_assert`` with no effective assertion (e.g.
-``min_rows=0`` alone) are ``UNVERIFIABLE`` rather than passing
-anything. Non-command checks are bounded too: JSON/CSV inputs
+schema, ``csv_assert`` with no effective assertion (e.g.
+``min_rows=0`` alone), ``file_exists`` on the workspace root, and a
+no-op ``command_exit`` (``true`` expecting 0, ``false`` expecting
+1) are ``UNVERIFIABLE`` rather than passing anything. A
+``numeric_assert`` literal ``value`` is the stated exception: it
+compares an operator-supplied constant, not worker output, so it
+is an operator attestation (and the wrong-oracle appeal fixture),
+not evidence about the work — prefer ``path`` for acceptance.
+Non-command checks are bounded too: JSON/CSV inputs
 have a size cap, ``file_hash`` streams in chunks under a larger
 cap, schema nesting depth is capped, and ``pattern`` matching
 runs in a subprocess under a deadline so a worker-supplied
@@ -129,7 +135,12 @@ we only half-understand must never produce a pass.
 Path safety is an honest boundary, not a sandbox: check paths are
 resolved (symlinks included) and must stay inside the workspace
 root, so a checklist cannot accidentally bless files outside the
-workspace. It does not confine the worker process itself, which in
+workspace. A regular file with ``st_nlink > 1`` is refused the
+same way (``UNVERIFIABLE``), matching staging: its content may be
+a file outside the workspace hardlinked in under a harmless name,
+which resolution alone cannot see. The price is that a file
+legitimately hardlinked within the workspace is also refused.
+It does not confine the worker process itself, which in
 the default local tier runs with the user's own permissions.
 """
 
@@ -287,6 +298,21 @@ def _resolve_path(params: dict[str, Any], root: Path) -> Path:
     resolved = candidate.resolve()
     if not resolved.is_relative_to(root_resolved):
         raise _ParamError(f"path {raw!r} escapes the workspace root")
+    # Hardlink escape: resolution sees an in-workspace path, but a
+    # file with st_nlink > 1 may be content from outside the
+    # workspace linked in under a harmless name (the same reason
+    # staging refuses hardlinks). Directories normally have
+    # st_nlink > 1, so only regular files are refused.
+    try:
+        info = resolved.stat()
+    except OSError:
+        info = None  # missing path: each check reports it its own way
+    if info is not None and resolved.is_file() and info.st_nlink > 1:
+        raise _ParamError(
+            f"path {raw!r} is a hardlinked file (st_nlink={info.st_nlink}); "
+            "refusing to check content that may be linked in from "
+            "outside the workspace"
+        )
     return resolved
 
 
@@ -676,7 +702,10 @@ def _run_argv(
     file, so no pipe deadlock). Output goes to temp files (polled
     for size) instead of pipes buffered in memory; the cap is
     re-checked after exit so a fast flood that finishes inside
-    one poll interval is still caught. On timeout or output flood
+    one poll interval is still caught. The deadline is likewise
+    judged retrospectively after exit: a command that finishes
+    past its timeout inside one poll interval is still a timeout,
+    not a pass. On timeout or output flood
     the whole process group is killed; a child that detached into
     its own session can still outlive the kill — not a sandbox.
     """
@@ -688,6 +717,7 @@ def _run_argv(
         if input_bytes is not None:
             in_file.write(input_bytes)
             in_file.seek(0)
+        started = time.monotonic()
         process = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -697,7 +727,7 @@ def _run_argv(
             env=env,
             start_new_session=True,
         )
-        deadline = time.monotonic() + timeout
+        deadline = started + timeout
         timed_out = False
         flooded = False
         while True:
@@ -725,6 +755,12 @@ def _run_argv(
             or os.fstat(err_file.fileno()).st_size > _MAX_OUTPUT_BYTES
         ):
             flooded = True
+        if not timed_out and time.monotonic() > deadline:
+            # Retrospective deadline: the process exited on its own
+            # but after the timeout (inside one poll interval, so
+            # the wait loop never saw the deadline pass). That is
+            # still a timeout, judged UNVERIFIABLE by the caller.
+            timed_out = True
         if flooded:
             raise _OutputLimitError(
                 f"output exceeded {_MAX_OUTPUT_BYTES} bytes; check aborted"
@@ -758,6 +794,16 @@ def _check_command_exit(params: dict[str, Any], root: Path) -> CheckResult:
     expected_exit = params.get("expected_exit", 0)
     if not isinstance(expected_exit, int) or isinstance(expected_exit, bool):
         raise _ParamError("param 'expected_exit' must be an integer")
+    # No-op commands with their fixed exit code expected check
+    # nothing about the work and must not vacuously pass. (The
+    # mismatched form, e.g. ``true`` expecting 1, still runs and
+    # honestly fails.)
+    fixed_exit = {"true": 0, "false": 1}.get(Path(command[0]).name)
+    if fixed_exit is not None and expected_exit == fixed_exit:
+        raise _ParamError(
+            f"command {command!r} is a no-op that always exits "
+            f"{fixed_exit}; as an acceptance check it is vacuous"
+        )
     timeout = _timeout_param(params, default=60)
     root_resolved = root.resolve()
     try:

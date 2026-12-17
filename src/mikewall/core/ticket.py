@@ -184,6 +184,10 @@ class AcceptanceCriterion:
             raise ValueError("criterion contains must be a non-empty string")
         if self.contains is not None and self.check_type is not None:
             raise ValueError("criterion must use either 'contains' or 'check_type', not both")
+        if self.check_type is not None and (
+            not isinstance(self.check_type, str) or not self.check_type.strip()
+        ):
+            raise ValueError("criterion check_type must be a non-empty string or None")
         if self.params is not None and not isinstance(self.params, Mapping):
             raise TypeError("criterion params must be a mapping or None")
         if self.params is not None:
@@ -196,9 +200,14 @@ class AcceptanceCriterion:
                 raise ValueError("criterion params are nested too deeply") from exc
             object.__setattr__(self, "params", copied)
         # Accept the plain strings "public" / "hidden" as a courtesy.
-        object.__setattr__(self, "visibility", Visibility(self.visibility))
-        if not str(self.id).strip():
-            raise ValueError("acceptance criterion id must not be empty")
+        try:
+            object.__setattr__(self, "visibility", Visibility(self.visibility))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"criterion visibility must be a Visibility, got {self.visibility!r}"
+            ) from exc
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("acceptance criterion id must be a non-empty string")
 
     @property
     def is_hidden(self) -> bool:
@@ -282,12 +291,60 @@ class Ticket:
 
     def __post_init__(self) -> None:
         for name in ("title", "background", "scope", "goal"):
-            if not getattr(self, name).strip():
-                raise ValueError(f"ticket {name} must not be empty")
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"ticket {name} must be a non-empty string")
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("ticket id must be a non-empty string")
+        # Materialize the checklist: a generator would be exhausted
+        # by the duplicate-id scan below and leave the ticket with
+        # an empty checklist, bypassing "no checklist, no dispatch".
+        # A plain string is iterable too, but it is never a checklist.
+        if isinstance(self.acceptance_criteria, (str, bytes)):
+            raise TypeError("ticket acceptance_criteria must be a list of criteria")
+        try:
+            criteria = list(self.acceptance_criteria)
+        except TypeError as exc:
+            raise TypeError(
+                "ticket acceptance_criteria must be an iterable of criteria"
+            ) from exc
+        for criterion in criteria:
+            if not isinstance(criterion, AcceptanceCriterion):
+                raise TypeError(
+                    "ticket acceptance_criteria must contain only "
+                    f"AcceptanceCriterion items, got {type(criterion).__name__}"
+                )
+        self.acceptance_criteria = criteria
         if not self.acceptance_criteria:
             raise ValueError(
                 "ticket must carry at least one acceptance criterion: no checklist, no dispatch"
             )
+        # Same materialization for constraints: constraints="abc"
+        # would otherwise be read as three one-letter constraints.
+        if isinstance(self.constraints, (str, bytes)):
+            raise TypeError("ticket constraints must be a list of strings, not a string")
+        try:
+            constraints = list(self.constraints)
+        except TypeError as exc:
+            raise TypeError("ticket constraints must be an iterable of strings") from exc
+        for constraint in constraints:
+            if not isinstance(constraint, str):
+                raise TypeError("ticket constraints must contain only strings")
+        self.constraints = constraints
+        if self.frozen_checklist_hash is not None and (
+            not isinstance(self.frozen_checklist_hash, str)
+            or not self.frozen_checklist_hash.strip()
+        ):
+            raise ValueError("ticket frozen_checklist_hash must be a non-empty string or None")
+        # A plain-string status (mutated in, or passed at
+        # construction) hashes equal to the StrEnum member but
+        # breaks every ``.value`` read; coerce or refuse here.
+        try:
+            self.status = TicketStatus(self.status)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"ticket status must be a TicketStatus, got {self.status!r}"
+            ) from exc
         # Criterion ids are the handle evidence, quarantine, and
         # appeals refer to. A duplicated id (public or hidden)
         # would let one criterion's quarantine/verdict spill over
@@ -315,13 +372,42 @@ class Ticket:
         if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
             raise ValueError("ticket version must be a positive integer")
 
-    def transition(self, to_status: TicketStatus, note: str = "") -> None:
+    def can_transition(self, to_status: TicketStatus | str) -> bool:
+        """Whether ``transition(to_status)`` would be allowed now.
+
+        Lets callers that must record the move elsewhere first
+        (the coordinator writes the event log before mutating)
+        pre-check legality without duplicating the table.
+        """
+        try:
+            target = TicketStatus(to_status)
+            current = TicketStatus(self.status)
+        except (ValueError, TypeError):
+            return False
+        return target in _ALLOWED_TRANSITIONS[current]
+
+    def transition(self, to_status: TicketStatus | str, note: str = "") -> None:
         """Move the ticket to ``to_status``, recording the change.
+
+        A plain string naming a status is coerced to the enum, so
+        ``ticket.status`` is always a :class:`TicketStatus` and
+        ``.value`` reads never break on a string-polluted status.
 
         Raises:
             InvalidTransitionError: if the move is not in the allowed
-                transition table.
+                transition table, or ``to_status`` names no status.
         """
+        if not isinstance(note, str):
+            raise TypeError("transition note must be a string")
+        try:
+            target = TicketStatus(to_status)
+        except (ValueError, TypeError) as exc:
+            raise InvalidTransitionError(
+                f"ticket {self.id}: {to_status!r} is not a ticket status"
+            ) from exc
+        # Heal a status mutated to a plain string after construction.
+        self.status = TicketStatus(self.status)
+        to_status = target
         allowed = _ALLOWED_TRANSITIONS[self.status]
         if to_status not in allowed:
             raise InvalidTransitionError(
@@ -341,7 +427,7 @@ class Ticket:
     @property
     def is_terminal(self) -> bool:
         """Whether the ticket can no longer change state."""
-        return not _ALLOWED_TRANSITIONS[self.status]
+        return not _ALLOWED_TRANSITIONS[TicketStatus(self.status)]
 
     @property
     def public_criteria(self) -> list[AcceptanceCriterion]:
@@ -378,5 +464,5 @@ class Ticket:
                 else None
             ),
             "version": self.version,
-            "status": self.status.value,
+            "status": TicketStatus(self.status).value,
         }

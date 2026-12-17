@@ -66,9 +66,35 @@ class Budget:
             raise ValueError("budget max_seconds must be a positive finite number")
 
 
+# Finite stand-in for an unmeasurable / overflowed elapsed time.
+# ``BudgetUsage`` refuses non-finite values, so meters clamp a
+# broken clock (NaN/inf) or an overflowing sum to this sentinel:
+# it trips any declared ``max_seconds`` (fail closed) while staying
+# a plain finite float for reporting and JSON serialization.
+_ELAPSED_SENTINEL = 1e308
+
+
+def _clamp_elapsed(value: float) -> float:
+    """Finite, non-negative elapsed seconds; broken clocks trip."""
+    if not math.isfinite(value):
+        # NaN compares false against every limit, so it must not
+        # pass through as "within budget": treat any non-finite
+        # reading as effectively unbounded consumption.
+        return _ELAPSED_SENTINEL
+    return min(max(0.0, value), _ELAPSED_SENTINEL)
+
+
 @dataclass(frozen=True)
 class BudgetUsage:
-    """Consumption recorded so far for one ticket."""
+    """Consumption recorded so far for one ticket.
+
+    Invariant: every dimension is a non-negative finite number.
+    Negative or non-finite consumption is meaningless and, if it
+    reached a report, would silently understate (or NaN-poison)
+    the account — so construction rejects it with ``ValueError``
+    instead of letting each consumer clamp defensively. Callers
+    merging untrusted snapshots must clamp/validate first.
+    """
 
     steps: int = 0
     tokens: int = 0
@@ -79,6 +105,30 @@ class BudgetUsage:
     # before reporting, or an adjudicator reported no usage.
     # Sticky: once any part is estimated, the total is estimated.
     metering_estimated: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("steps", "tokens"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(
+                    f"budget usage {name} must be a non-negative integer, got {value!r}"
+                )
+        if (
+            not isinstance(self.elapsed_seconds, (int, float))
+            or isinstance(self.elapsed_seconds, bool)
+            or not math.isfinite(self.elapsed_seconds)
+            or self.elapsed_seconds < 0
+        ):
+            raise ValueError(
+                "budget usage elapsed_seconds must be a non-negative "
+                f"finite number, got {self.elapsed_seconds!r}"
+            )
+        if not isinstance(self.metering_estimated, bool):
+            raise ValueError(
+                f"budget usage metering_estimated must be a bool, "
+                f"got {self.metering_estimated!r}"
+            )
+        object.__setattr__(self, "elapsed_seconds", float(self.elapsed_seconds))
 
     def as_dict(self) -> dict[str, float | int | bool]:
         return {
@@ -135,6 +185,8 @@ class BudgetMeter:
                 raise ValueError(f"cannot charge {name}={value!r}: must be a non-negative int")
         self._steps += steps
         self._tokens += tokens
+        if not isinstance(metering_estimated, bool):
+            raise ValueError("metering_estimated must be a bool")
         self._metering_estimated = self._metering_estimated or metering_estimated
         return self.status()
 
@@ -143,7 +195,10 @@ class BudgetMeter:
         return BudgetUsage(
             steps=self._steps,
             tokens=self._tokens,
-            elapsed_seconds=max(0.0, self._clock() - self._started_at),
+            # A backwards clock reads as 0; a NaN/inf clock reads as
+            # unbounded (trips max_seconds) rather than crashing
+            # BudgetUsage construction or passing as within budget.
+            elapsed_seconds=_clamp_elapsed(self._clock() - self._started_at),
             metering_estimated=self._metering_estimated,
         )
 
@@ -232,7 +287,13 @@ class BudgetLedger:
             )
         self._steps += steps
         self._tokens += tokens
-        self._elapsed_seconds += float(elapsed_seconds)
+        # Clamp the running sum: individually finite charges can
+        # still overflow to inf, which BudgetUsage now rejects.
+        self._elapsed_seconds = _clamp_elapsed(
+            self._elapsed_seconds + float(elapsed_seconds)
+        )
+        if not isinstance(metering_estimated, bool):
+            raise ValueError("metering_estimated must be a bool")
         self._metering_estimated = self._metering_estimated or metering_estimated
         return self.status()
 

@@ -32,7 +32,9 @@
 - **constraints**：预算、时限、禁用动作等硬限制。
 
 状态机：`draft → ready → dispatched → running → submitted → verifying
-→ done / rejected`，`rejected → ready` 支持返工，任意非终态可 `cancelled`。
+→ done / rejected`，`rejected → ready` 支持返工，`rejected → appealed`
+支持对验收清单本身申诉（机器复核/人工裁决后回 `done`/`ready`/`rejected`），
+任意非终态可 `cancelled`，预算超限进入 `budget_exceeded` 终态。
 非法流转直接抛 `InvalidTransitionError`——状态错乱是编程错误，
 不该被静默吞掉。每一次流转都记录进 `history` 审计轨迹。
 
@@ -73,15 +75,16 @@ Verifier 只拿到工单契约与最终产出，看不到 Worker 的思维链。
 函数调用、属性访问、变量名一律拒绝，指数有上限防资源耗尽。
 这是工具层的通用原则：**工具的输入来自模型，必须按不可信输入处理**。
 
-M2 起工具带权限分级（只读 / 副作用 / 危险对外），
-M3 的审批门对第三级动作暂停并请求人工确认。
+工具带权限分级（只读 / 副作用 / 危险对外），审批门
+（`mikewall.approval`）对危险动作暂停并请求人工确认，审批展示前
+参数先脱敏；未声明分级的工具默认按危险处理（fail-closed）。
 
 ## 路线图对应的设计预留
 
-- **memory**：已完成工单（契约 + 轨迹 + 判定）沉淀为情景记忆，
-  规划新工单前检索相似经验，避免重复踩坑。
-- **approval**：危险动作的人工审批门，见上。
-- **observability**：M1 已记录状态轨迹、执行步骤与 token 用量，
-  M3 做成结构化日志与看板。
-- **evals**：基准任务集跑通过率，用数据证明系统能干活，
-  而不是靠演示视频。
+- **memory**（占位，未实现）：已完成工单沉淀为情景记忆、
+  规划前检索相似经验，是后续方向，当前包仅为占位。
+- **approval**（已实现）：危险动作的人工审批门，见上。
+- **observability**（占位，未实现）：状态轨迹、执行步骤与 token
+  用量已由 core 的事件日志与预算模块记录；看板未做。
+- **evals**：冻结任务集与实验 harness 已就位；通过率结论以
+  实验报告的预登记口径为准，样本不足时只报中间数、不下定论。
