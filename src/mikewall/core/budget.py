@@ -32,6 +32,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from mikewall.errors import MikewallError
+
 
 @dataclass(frozen=True)
 class Budget:
@@ -96,7 +98,7 @@ class BudgetStatus:
     exceeded_reason: str | None = None
 
 
-class BudgetExceededError(RuntimeError):
+class BudgetExceededError(MikewallError, RuntimeError):
     """Raised by :meth:`BudgetMeter.require_within` when tripped."""
 
     def __init__(self, status: BudgetStatus) -> None:

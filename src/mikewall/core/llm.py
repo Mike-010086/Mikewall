@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+from mikewall.errors import LLMError
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,7 @@ class MockLLM:
     ) -> LLMResponse:
         self.calls.append(list(messages))
         if not self._responses:
-            raise RuntimeError("MockLLM ran out of scripted responses")
+            raise LLMError("MockLLM ran out of scripted responses")
         return self._responses.pop(0)
 
 
@@ -131,6 +134,10 @@ class OpenAICompatibleClient:
             The key itself is never accepted as a code literal by
             convention — secrets live in the environment, not the repo.
         timeout: Per-request timeout in seconds.
+
+    Failures raise :class:`~mikewall.errors.LLMError` with the
+    endpoint, model, and HTTP status (when any) in the message and
+    the original exception chained. No automatic retry.
     """
 
     def __init__(
@@ -174,9 +181,42 @@ class OpenAICompatibleClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        return self._parse_response(body)
+        # Every failure mode is wrapped in LLMError (original chained)
+        # so callers never see raw urllib/json/KeyError failures.
+        # No retry here: retrying would silently spend budget the
+        # ticket did not declare; callers may retry explicitly.
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace").strip()[:200]
+            except Exception:  # body unreadable; status alone still helps
+                detail = ""
+            raise LLMError(
+                f"LLM request to {self.base_url} (model {self.model!r}) "
+                f"failed with HTTP {exc.code}"
+                + (f": {detail}" if detail else ""),
+                status=exc.code,
+            ) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise LLMError(
+                f"LLM request to {self.base_url} (model {self.model!r}) "
+                f"failed: {exc}"
+            ) from exc
+        except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError
+            raise LLMError(
+                f"LLM response from {self.base_url} (model {self.model!r}) "
+                f"was not valid JSON: {exc}"
+            ) from exc
+        try:
+            return self._parse_response(body)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
+            raise LLMError(
+                f"LLM response from {self.base_url} (model {self.model!r}) "
+                f"did not match the chat-completions shape: {exc!r}"
+            ) from exc
 
     @staticmethod
     def _parse_response(body: dict[str, Any]) -> LLMResponse:

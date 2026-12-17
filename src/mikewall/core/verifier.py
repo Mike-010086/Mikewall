@@ -15,7 +15,13 @@ because "the checklist is broken" and "the work is wrong" need
 different responses. Quarantined counts as neither pass nor
 fail: the ticket is judged on its remaining criteria, but if
 *every* criterion is quarantined there is no evidence left and
-the report does not pass — no evidence, no release.
+the report does not pass — no evidence, no release. A
+quarantined *hidden* criterion also blocks release: otherwise a
+worker could toggle a hidden command check (state file, timing)
+to manufacture flakiness and quarantine the hidden checklist
+out of its own verdict. It must return a deterministic pass on
+a rework round (or be dropped/revised by a human adjudicator)
+before the ticket can be done.
 
 Verification is not free: every check execution — the first run
 of each criterion and every flaky-detection rerun — costs one
@@ -62,6 +68,7 @@ from typing import Protocol, runtime_checkable
 from mikewall.core.budget import BudgetMeter
 from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.ticket import AcceptanceCriterion, Ticket
+from mikewall.errors import MikewallError
 
 
 @dataclass(frozen=True)
@@ -152,25 +159,30 @@ class VerificationReport:
 
         Fail-closed boundaries: no verdicts, or every criterion
         quarantined, means no evidence — never a pass. A tripped
-        rerun budget also never passes.
+        rerun budget also never passes. A quarantined hidden
+        criterion blocks release (see module docstring): flaky
+        isolation must not be a worker-manufacturable bypass of
+        the hidden checklist.
         """
         if self.budget_exceeded_reason is not None:
+            return False
+        if any(v.quarantined and v.criterion.is_hidden for v in self.verdicts):
             return False
         decidable = self.decidable
         return bool(decidable) and all(v.status is CheckStatus.PASS for v in decidable)
 
     @property
     def hidden_not_passed(self) -> int:
-        """How many hidden criteria did not pass (fail or unverifiable).
+        """How many hidden criteria did not pass.
 
-        Quarantined hidden criteria are excluded: they were
-        isolated as unstable, not judged against the work.
+        Quarantined hidden criteria count: they block release
+        until re-proved, so worker feedback must show that
+        something hidden is still outstanding (count only).
         """
         return sum(
             1
             for v in self.verdicts
-            if v.criterion.is_hidden
-            and v.status in (CheckStatus.FAIL, CheckStatus.UNVERIFIABLE)
+            if v.criterion.is_hidden and v.status is not CheckStatus.PASS
         )
 
     def with_quarantined(
@@ -242,7 +254,7 @@ class VerificationReport:
         return "\n".join(lines)
 
 
-class VerificationError(RuntimeError):
+class VerificationError(MikewallError, RuntimeError):
     """Verification crashed part-way; carries executions spent.
 
     ``check_executions`` counts check executions that completed

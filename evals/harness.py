@@ -127,7 +127,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
-import hashlib
 import inspect
 import json
 import math
@@ -153,6 +152,7 @@ from evals.baselines import (
     AgentRequest,
     BaselineAgent,
     EvalTask,
+    _starter_snapshot,
     load_task,
     make_smoke_agent,
     prepare_workspace,
@@ -372,48 +372,6 @@ def _false_rejection_category(record: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _starter_fingerprint(workspace: Path) -> dict[str, tuple[str, ...]]:
-    """Fingerprint ``workspace/starter/`` (content, kind, permissions).
-
-    Same semantics as the baseline runners: modification, addition,
-    removal, symlink swaps, and permission-only changes all register.
-    Checked at invocation boundaries, not continuously.
-    """
-    starter = workspace / "starter"
-    snapshot: dict[str, tuple[str, ...]] = {}
-    if not starter.is_dir() or starter.is_symlink():
-        return {".": ("missing-or-symlink",)}
-
-    def mode_of(entry: Path) -> str:
-        try:
-            return oct(entry.lstat().st_mode & 0o7777)
-        except OSError:
-            return "unreadable"
-
-    snapshot["."] = ("dir", mode_of(starter))
-    for dirpath, dirnames, filenames in os.walk(starter, followlinks=False):
-        base = Path(dirpath)
-        for name in list(dirnames):
-            entry = base / name
-            relative = entry.relative_to(starter).as_posix()
-            if entry.is_symlink():
-                snapshot[relative] = ("symlink", mode_of(entry), os.readlink(entry))
-                dirnames.remove(name)
-            else:
-                snapshot[relative] = ("dir", mode_of(entry))
-        for name in filenames:
-            entry = base / name
-            relative = entry.relative_to(starter).as_posix()
-            if entry.is_symlink():
-                snapshot[relative] = ("symlink", mode_of(entry), os.readlink(entry))
-            elif entry.is_file():
-                digest = hashlib.sha256(entry.read_bytes()).hexdigest()
-                snapshot[relative] = ("file", mode_of(entry), digest)
-            else:
-                snapshot[relative] = ("other", mode_of(entry))
-    return snapshot
-
-
 def _write_returned_files(workspace: Path, files: Mapping[str, str]) -> str | None:
     """Write agent-returned files inside the workspace; error or None.
 
@@ -586,14 +544,14 @@ class _AgentWorker:
         self._timeout = timeout_seconds
         self._budget_seconds = budget_seconds
         self._spent_seconds = 0.0
-        self._starter_snapshot = _starter_fingerprint(workspace)
+        self._starter_snapshot = _starter_snapshot(workspace)
         self.attempts = 0
         self.feedback: str | None = None
         self.fatal: str | None = None
         self.metering_estimated = False
 
     def _starter_changed(self) -> tuple[str, ...]:
-        current = _starter_fingerprint(self._workspace)
+        current = _starter_snapshot(self._workspace)
         return tuple(
             relative
             for relative in sorted(set(self._starter_snapshot) | set(current))

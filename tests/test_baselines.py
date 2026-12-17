@@ -625,6 +625,110 @@ def test_direct_starter_tampering_fails_run_in_both_groups(tmp_path: Path) -> No
     assert (result_d.failure_reason or "").startswith("starter_tampered")
 
 
+def test_starter_pycache_regeneration_is_not_tampering(tmp_path: Path) -> None:
+    # Regression (pilot C05): importing a starter module writes
+    # __pycache__/*.pyc into the workspace copy; that regenerable
+    # output must not false-reject the run as starter_tampered.
+    evals_root = _make_custom_task(
+        tmp_path,
+        [_check("o", "file_exists", {"path": "output/x.txt"})],
+        starter={"legacy.py": "VALUE = 1\n"},
+    )
+    # A pre-existing package, so its __pycache__ is regeneration,
+    # not a newly added directory.
+    pkg = evals_root / "tasks" / "T01" / "starter" / "pkg"
+    pkg.mkdir()
+    (pkg / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    def importing_agent(request: AgentRequest) -> AgentOutcome:
+        starter = request.workspace / "starter"
+        pycache = starter / "__pycache__"
+        pycache.mkdir()
+        (pycache / "legacy.cpython-312.pyc").write_bytes(b"\x00bytecode")
+        nested = starter / "pkg" / "__pycache__"
+        nested.mkdir(parents=True)
+        (nested / "mod.cpython-312.pyo").write_bytes(b"\x00bytecode")
+        pytest_cache = starter / ".pytest_cache" / "v" / "cache"
+        pytest_cache.mkdir(parents=True)
+        (starter / ".pytest_cache" / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+        )
+        (pytest_cache / "lastfailed").write_text("{}", encoding="utf-8")
+        return AgentOutcome(
+            delivered=True, steps=1, files={"output/x.txt": "hi"}
+        )
+
+    for group, runner in (("b", run_group_b), ("d", run_group_d)):
+        result = runner(
+            "T01", importing_agent, evals_root=evals_root,
+            workspace_root=tmp_path / f"ws-{group}",
+            budget=Budget(max_steps=50),
+        )
+        assert result.delivered, result.failure_reason
+        assert result.failure_reason is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        # Editing a starter source file is still tampering.
+        lambda starter: (starter / "legacy.py").write_text(
+            "VALUE = 2\n", encoding="utf-8"
+        ),
+        # Adding a new source file is still tampering.
+        lambda starter: (starter / "evil.py").write_text(
+            "VALUE = 2\n", encoding="utf-8"
+        ),
+        # A source/data file hidden inside __pycache__ is not
+        # regenerable output; the cache dir is not excluded wholesale.
+        lambda starter: (
+            (starter / "__pycache__").mkdir(),
+            (starter / "__pycache__" / "evil.py").write_text(
+                "VALUE = 2\n", encoding="utf-8"
+            ),
+        ),
+        lambda starter: (
+            (starter / "__pycache__").mkdir(),
+            (starter / "__pycache__" / "data.txt").write_text(
+                "x", encoding="utf-8"
+            ),
+        ),
+        # A bare .pyc outside __pycache__ is sourceless-importable,
+        # never regenerable output.
+        lambda starter: (starter / "evil.pyc").write_bytes(b"\x00bytecode"),
+    ],
+    ids=[
+        "modify_source",
+        "add_source",
+        "add_source_in_pycache",
+        "add_data_in_pycache",
+        "add_bare_pyc",
+    ],
+)
+def test_starter_source_tampering_still_detected(
+    tmp_path: Path, mutate
+) -> None:
+    evals_root = _make_custom_task(
+        tmp_path,
+        [_check("o", "file_exists", {"path": "output/x.txt"})],
+        starter={"legacy.py": "VALUE = 1\n"},
+    )
+
+    def tampering_agent(request: AgentRequest) -> AgentOutcome:
+        mutate(request.workspace / "starter")
+        return AgentOutcome(
+            delivered=True, steps=1, files={"output/x.txt": "hi"}
+        )
+
+    result = run_group_b(
+        "T01", tampering_agent, evals_root=evals_root,
+        workspace_root=tmp_path / "ws", budget=Budget(max_steps=50),
+    )
+    assert not result.delivered
+    assert result.attempts == 1  # no retry past an integrity violation
+    assert (result.failure_reason or "").startswith("starter_tampered")
+
+
 def test_workspace_inside_source_task_dir_is_refused(tmp_path: Path) -> None:
     evals_root = _make_task(tmp_path)
     task = load_task("T01", evals_root)

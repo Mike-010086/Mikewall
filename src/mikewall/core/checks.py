@@ -48,7 +48,7 @@ code is ``FAIL``. Evidence carries the exit code and a truncated
 tail of stdout/stderr.
 
 Flaky semantics: a ``command_exit``/``pytest_run`` check that
-``FAIL``\ s is rerun once. A consistent second failure is a true
+fails is rerun once. A consistent second failure is a true
 ``FAIL``. Inconsistent results (fail then pass, or fail then
 unverifiable) mark the check ``flaky_suspected`` and return
 ``QUARANTINED``: the criterion is isolated out of the verdict --
@@ -56,7 +56,13 @@ counted as neither pass nor fail -- and the ticket is judged on
 its remaining criteria. Quarantine is not a pass: if every
 criterion is quarantined there is no evidence left, so the
 ticket must not be released as done (fail closed, see
-:class:`mikewall.core.verifier.VerificationReport`). The rerun
+:class:`mikewall.core.verifier.VerificationReport`). A
+*hidden* quarantined criterion likewise blocks release: a
+worker who can toggle a hidden command check (state file,
+timing, randomness) must not be able to manufacture its own
+quarantine and walk past the hidden checklist — the criterion
+has to come back with a deterministic ``PASS`` on a rework
+round before the ticket can be done. The rerun
 doubles the cost of genuinely failing command checks; reruns are
 counted on the result (``CheckResult.reruns``) so the verifier
 can charge them to the ticket budget instead of hiding them.
@@ -68,11 +74,22 @@ output capped). This is not a sandbox: the command inherits the
 verifier's environment, so run the verifier with a clean one, and
 a command can still spawn detached children that outlive a timeout
 kill. ``pytest_run`` is isolated from workspace configuration —
-ancestor ``conftest.py`` files are cut off (``--confcutdir``),
-``addopts``/``pythonpath`` ini settings and ``PYTEST_ADDOPTS`` are
-neutralized, and plugin autoload is disabled — because a worker
-who can write the workspace root could otherwise fake a pass
-without touching the tests. What isolation cannot fix: a test
+it runs under ``python -I`` (isolated mode: the workspace root
+is not on ``sys.path``, ``PYTHON*`` environment is ignored, so a
+planted ``pytest.py``/``pytest/`` in the root cannot shadow the
+real pytest; such shadow modules on the path to the tests are
+also refused outright), ancestor ``conftest.py`` files are cut
+off (``--confcutdir``; a root ``conftest.py`` that would load
+for root-level tests is refused), ``addopts``/``pythonpath``
+ini settings and ``PYTEST_ADDOPTS`` are neutralized, plugin
+autoload is disabled, and the test path is passed with a
+``./`` prefix so a dash-named path cannot be parsed as a pytest
+option (``--collect-only`` and friends; pytest does not honour
+a bare ``--`` separator here) — because a worker who can
+write the workspace root could otherwise fake a pass without
+touching the tests. The price of isolation: the workspace root
+is not importable, so tests must import installed packages or
+packages inside the test tree. What isolation cannot fix: a test
 path (or a ``conftest.py`` inside it) that the worker can rewrite
 is gameable. Put the tests that matter outside the worker's
 writable tree.
@@ -83,8 +100,17 @@ Unknown ``params`` keys are likewise ``UNVERIFIABLE`` for every check
 type (each type defines its allowed key set): a misspelled or
 foreign-dialect param must never be silently ignored, because the
 check that then runs is weaker than the checklist author wrote.
-``csv_assert`` with no assertion params at all is also
-``UNVERIFIABLE`` rather than vacuously passing.
+Vacuous checks fail closed the same way: an empty ``contains``,
+non-finite numeric bounds/tolerances/aggregates (``nan``/``inf``
+make ``ne``/``approx`` comparisons trivially true), an empty JSON
+schema, and ``csv_assert`` with no effective assertion (e.g.
+``min_rows=0`` alone) are ``UNVERIFIABLE`` rather than passing
+anything. Non-command checks are bounded too: JSON/CSV inputs
+have a size cap, ``file_hash`` streams in chunks under a larger
+cap, schema nesting depth is capped, and ``pattern`` matching
+runs in a subprocess under a deadline so a worker-supplied
+string cannot hang the verifier with catastrophic backtracking
+(ReDoS) against an operator-supplied pattern.
 
 JSON Schema subset (self-contained, zero dependencies): ``type``
 (string/integer/number/boolean/object/array/null), ``enum``,
@@ -111,6 +137,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -148,6 +175,22 @@ _EVIDENCE_OUTPUT_LIMIT = 500
 # Hard cap on captured command output; beyond this the check is
 # UNVERIFIABLE rather than buffering unbounded output in memory.
 _MAX_OUTPUT_BYTES = 5_000_000
+# Bounds for non-command checks, whose input files are worker
+# output: parsed-in-memory inputs (JSON/CSV) cap at 10MB,
+# file_hash streams in chunks under a 100MB cap. Beyond the cap
+# the check is UNVERIFIABLE (fail closed), never an OOM.
+_MAX_PARSED_FILE_BYTES = 10_000_000
+_MAX_HASH_FILE_BYTES = 100_000_000
+_HASH_CHUNK_BYTES = 1_000_000
+# Schema nesting / pattern bounds: depth caps keep recursive
+# validation off the C stack, and pattern matching runs in a
+# subprocess (see _pattern_search) under these deadlines.
+_MAX_SCHEMA_DEPTH = 100
+_MAX_PATTERN_CHARS = 1000
+_MAX_PATTERN_VALUE_CHARS = 100_000
+_PATTERN_TIMEOUT_SECONDS = 2.0
+_SCHEMA_EVAL_TIMEOUT_SECONDS = 10.0
+_MAX_SCHEMA_ERRORS = 20
 
 _NUMERIC_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge", "approx", "between"})
 _AGGREGATES = frozenset({"min", "max", "mean", "sum", "count"})
@@ -235,8 +278,8 @@ def _resolve_path(params: dict[str, Any], root: Path) -> Path:
     and symlinks pointing outside are rejected after resolution.
     """
     raw = _require(params, "path")
-    if not isinstance(raw, str) or not raw.strip():
-        raise _ParamError("param 'path' must be a non-empty string")
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise _ParamError("param 'path' must be a non-empty string without NUL bytes")
     root_resolved = root.resolve()
     candidate = Path(raw)
     if not candidate.is_absolute():
@@ -252,27 +295,43 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_finite_number(value: Any) -> bool:
+    """A real number that is not nan/inf (ints are always finite)."""
+    return _is_number(value) and (isinstance(value, int) or math.isfinite(value))
+
+
 def _compare(op: str, actual: float, expected: Any, tolerance: Any) -> bool:
-    """Apply a numeric comparison; raises _ParamError on bad params."""
+    """Apply a numeric comparison; raises _ParamError on bad params.
+
+    Non-finite expected/tolerance/bounds are refused: ``x != nan``
+    and ``abs(x - y) <= inf`` are trivially true, so accepting
+    them would let a checklist typo (or a worker-planted ``nan``
+    aggregate) pass anything.
+    """
     if not isinstance(op, str) or op not in _NUMERIC_OPS:
         raise _ParamError(f"unknown numeric op {op!r}")
+    if not math.isfinite(actual):
+        raise _ParamError(f"actual value {actual!r} is not finite")
     if op == "between":
         if (
             not isinstance(expected, (list, tuple))
             or len(expected) != 2
-            or not all(_is_number(v) for v in expected)
+            or not all(_is_finite_number(v) for v in expected)
         ):
-            raise _ParamError("'between' expects expected=[low, high] numbers")
+            raise _ParamError("'between' expects expected=[low, high] finite numbers")
         low, high = expected
         if low > high:
             raise _ParamError("'between' low must not exceed high")
         return low <= actual <= high
-    if not _is_number(expected):
-        raise _ParamError(f"expected must be a number, got {expected!r}")
+    if not _is_finite_number(expected):
+        raise _ParamError(f"expected must be a finite number, got {expected!r}")
     if op == "approx":
-        if not _is_number(tolerance) or tolerance < 0:
-            raise _ParamError("tolerance must be a non-negative number")
-        return abs(actual - expected) <= tolerance
+        if not _is_finite_number(tolerance) or tolerance < 0:
+            raise _ParamError("tolerance must be a non-negative finite number")
+        try:
+            return abs(actual - expected) <= tolerance
+        except OverflowError as exc:
+            raise _ParamError("approx comparison overflows") from exc
     return {
         "eq": actual == expected,
         "ne": actual != expected,
@@ -295,6 +354,10 @@ def _check_file_exists(params: dict[str, Any], root: Path) -> CheckResult:
     if kind not in ("file", "dir", "any"):
         raise _ParamError(f"kind must be 'file', 'dir' or 'any', got {kind!r}")
     rel = path.relative_to(root.resolve())
+    if rel == Path("."):
+        # The workspace root always exists; asserting it checks
+        # nothing and must not vacuously pass.
+        raise _ParamError("file_exists on the workspace root itself is vacuous")
     if not path.exists():
         return _fail(f"{rel} does not exist")
     if kind == "file" and not path.is_file():
@@ -314,20 +377,84 @@ def _check_file_hash(params: dict[str, Any], root: Path) -> CheckResult:
         # Nothing to hash: the check cannot run. (file_exists is the
         # check that fails on absence.)
         return _unverifiable(f"{rel} is missing or not a file; cannot hash")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if path.stat().st_size > _MAX_HASH_FILE_BYTES:
+        return _unverifiable(
+            f"{rel} exceeds the {_MAX_HASH_FILE_BYTES}-byte file_hash cap; cannot hash"
+        )
+    # Stream in chunks: the file is worker output and must not be
+    # read into memory whole. The byte count is re-checked while
+    # streaming in case the file grows after the stat.
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(_HASH_CHUNK_BYTES):
+            total += len(chunk)
+            if total > _MAX_HASH_FILE_BYTES:
+                return _unverifiable(
+                    f"{rel} exceeds the {_MAX_HASH_FILE_BYTES}-byte file_hash cap; cannot hash"
+                )
+            hasher.update(chunk)
+    digest = hasher.hexdigest()
     if digest == expected.lower():
         return _pass(f"{rel} sha256 matches {digest}")
     return _fail(f"{rel} sha256 is {digest}, expected {expected.lower()}")
 
 
+def _reject_json_constant(name: str) -> Any:
+    # Python's json accepts the non-standard NaN/Infinity tokens;
+    # a worker file using them must not smuggle non-finite values
+    # past numeric/schema checks.
+    raise ValueError(f"non-finite JSON constant {name} is not allowed")
+
+
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999 overflows to inf
+        raise ValueError(f"non-finite JSON number {text} is not allowed")
+    return value
+
+
 def _load_json(path: Path, rel: Path) -> Any:
-    """Parse a JSON file; missing/unparseable raises _ParamError."""
+    """Parse a JSON file; missing/unparseable raises _ParamError.
+
+    Bounded: files over the parsed-input cap are refused before
+    reading, and the read itself is capped in case the file grows
+    after the stat. Non-finite numbers (``NaN``/``Infinity``
+    tokens, ``1e999``) are refused, as are integers past the
+    interpreter's digit limit and nesting past the recursion
+    limit — all as _ParamError, never as escaping exceptions.
+    """
     if not path.is_file():
         raise _ParamError(f"{rel} is missing or not a file")
+    if path.stat().st_size > _MAX_PARSED_FILE_BYTES:
+        raise _ParamError(f"{rel} exceeds the {_MAX_PARSED_FILE_BYTES}-byte JSON input cap")
+    with path.open("rb") as handle:
+        raw = handle.read(_MAX_PARSED_FILE_BYTES + 1)
+    if len(raw) > _MAX_PARSED_FILE_BYTES:
+        raise _ParamError(f"{rel} exceeds the {_MAX_PARSED_FILE_BYTES}-byte JSON input cap")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        data = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise _ParamError(f"{rel} is not valid JSON: {exc}") from exc
+    # The C scanner tolerates nesting far past what recursive
+    # schema evaluation should walk; cap depth (the check at
+    # entry bounds recursion to the cap, however deep data is).
+    def check_depth(node: Any, depth: int) -> None:
+        if depth > _MAX_SCHEMA_DEPTH:
+            raise _ParamError(f"{rel} nesting exceeds {_MAX_SCHEMA_DEPTH} levels")
+        if isinstance(node, list):
+            for item in node:
+                check_depth(item, depth + 1)
+        elif isinstance(node, dict):
+            for item in node.values():
+                check_depth(item, depth + 1)
+
+    check_depth(data, 0)
+    return data
 
 
 def _check_json_schema(params: dict[str, Any], root: Path) -> CheckResult:
@@ -338,7 +465,11 @@ def _check_json_schema(params: dict[str, Any], root: Path) -> CheckResult:
     problem = _validate_schema(schema, "$schema")
     if problem is not None:
         return _unverifiable(f"unsupported or invalid schema: {problem}")
-    errors = _schema_errors(data, schema, "$")
+    evaluation = _SchemaEval(
+        root=root.resolve(),
+        deadline=time.monotonic() + _SCHEMA_EVAL_TIMEOUT_SECONDS,
+    )
+    errors = _schema_errors(data, schema, "$", evaluation)
     if errors:
         return _fail(f"{rel} violates schema: " + "; ".join(errors[:5]))
     return _pass(f"{rel} conforms to schema")
@@ -358,13 +489,18 @@ def _check_numeric_assert(params: dict[str, Any], root: Path) -> CheckResult:
         rel = path.relative_to(root.resolve())
         actual = _load_json(path, rel)
         pointer = params.get("pointer", "")
-        if not isinstance(pointer, str):
-            raise _ParamError("param 'pointer' must be a dotted string")
+        if not isinstance(pointer, str) or len(pointer) > 1000:
+            raise _ParamError("param 'pointer' must be a dotted string of at most 1000 chars")
         source = f"{rel}" + (f" at {pointer}" if pointer else "")
         for part in pointer.split(".") if pointer else []:
             if isinstance(actual, dict) and part in actual:
                 actual = actual[part]
-            elif isinstance(actual, list) and part.isdigit() and int(part) < len(actual):
+            elif (
+                isinstance(actual, list)
+                and part.isdigit()
+                and len(part) <= 18
+                and int(part) < len(actual)
+            ):
                 actual = actual[int(part)]
             else:
                 return _fail(f"{source}: no value at {pointer!r}")
@@ -378,26 +514,35 @@ def _check_numeric_assert(params: dict[str, Any], root: Path) -> CheckResult:
 
 
 def _check_csv_assert(params: dict[str, Any], root: Path) -> CheckResult:
-    # No assertion params = nothing is actually checked; that must
-    # not vacuously pass any readable CSV.
+    # No effective assertion = nothing is actually checked; that
+    # must not vacuously pass any readable CSV. min_rows=0 alone
+    # is vacuous (every CSV has at least zero data rows).
+    min_rows = params.get("min_rows")
     if not (
         "columns" in params
         or params.get("required_columns")
-        or "min_rows" in params
+        or (isinstance(min_rows, int) and not isinstance(min_rows, bool) and min_rows > 0)
         or "max_rows" in params
         or params.get("aggregates")
     ):
         raise _ParamError(
-            "csv_assert needs at least one assertion param "
-            "(columns, required_columns, min_rows, max_rows, aggregates)"
+            "csv_assert needs at least one effective assertion param "
+            "(columns, required_columns, min_rows > 0, max_rows, aggregates)"
         )
     path = _resolve_path(params, root)
     rel = path.relative_to(root.resolve())
     if not path.is_file():
         return _unverifiable(f"{rel} is missing or not a file")
+    if path.stat().st_size > _MAX_PARSED_FILE_BYTES:
+        return _unverifiable(f"{rel} exceeds the {_MAX_PARSED_FILE_BYTES}-byte CSV input cap")
     try:
-        with path.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.reader(handle))
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_PARSED_FILE_BYTES + 1)
+        if len(raw) > _MAX_PARSED_FILE_BYTES:
+            return _unverifiable(
+                f"{rel} exceeds the {_MAX_PARSED_FILE_BYTES}-byte CSV input cap"
+            )
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8"), newline="")))
     except (UnicodeDecodeError, csv.Error) as exc:
         return _unverifiable(f"{rel} cannot be parsed as CSV: {exc}")
     if not rows:
@@ -456,11 +601,18 @@ def _check_csv_assert(params: dict[str, Any], root: Path) -> CheckResult:
                 if cell == "":
                     continue
                 try:
-                    numbers.append(float(cell))
+                    number = float(cell)
                 except ValueError:
                     problems.append(f"column {column!r} has non-numeric cell {cell!r}")
                     bad = True
                     break
+                if not math.isfinite(number):
+                    # nan/inf cells (worker-written) would make ne/gt
+                    # aggregates trivially true; refuse them.
+                    problems.append(f"column {column!r} has non-finite cell {cell!r}")
+                    bad = True
+                    break
+                numbers.append(number)
             if bad:
                 continue
             if not numbers:
@@ -472,6 +624,9 @@ def _check_csv_assert(params: dict[str, Any], root: Path) -> CheckResult:
                 "sum": sum(numbers),
                 "mean": sum(numbers) / len(numbers),
             }[agg]
+            if not math.isfinite(actual):
+                problems.append(f"{agg}({column}) = {actual} is not finite")
+                continue
         if not _compare(op, actual, expected, spec.get("tolerance", 0)):
             problems.append(f"{agg}({column}) = {actual} does not satisfy {op} {expected!r}")
 
@@ -511,21 +666,32 @@ def _run_argv(
     cwd: Path,
     timeout: float,
     env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
 ) -> tuple[int | None, str, str, bool]:
     """Run argv without a shell; return (exit, stdout, stderr, timed_out).
 
     Raises OSError when the command cannot start at all, and
     _OutputLimitError when it floods past the output cap. Stdin is
-    closed. Output goes to temp files (polled for size) instead of
-    pipes buffered in memory. On timeout or output flood the whole
-    process group is killed; a child that detached into its own
-    session can still outlive the kill — this is not a sandbox.
+    closed unless ``input_bytes`` is given (written via a temp
+    file, so no pipe deadlock). Output goes to temp files (polled
+    for size) instead of pipes buffered in memory; the cap is
+    re-checked after exit so a fast flood that finishes inside
+    one poll interval is still caught. On timeout or output flood
+    the whole process group is killed; a child that detached into
+    its own session can still outlive the kill — not a sandbox.
     """
-    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+    with (
+        tempfile.TemporaryFile() as out_file,
+        tempfile.TemporaryFile() as err_file,
+        tempfile.TemporaryFile() as in_file,
+    ):
+        if input_bytes is not None:
+            in_file.write(input_bytes)
+            in_file.seek(0)
         process = subprocess.Popen(
             argv,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
+            stdin=in_file if input_bytes is not None else subprocess.DEVNULL,
             stdout=out_file,
             stderr=err_file,
             env=env,
@@ -554,6 +720,11 @@ def _run_argv(
                     process.kill()
                 process.wait()
                 break
+        if not flooded and (
+            os.fstat(out_file.fileno()).st_size > _MAX_OUTPUT_BYTES
+            or os.fstat(err_file.fileno()).st_size > _MAX_OUTPUT_BYTES
+        ):
+            flooded = True
         if flooded:
             raise _OutputLimitError(
                 f"output exceeded {_MAX_OUTPUT_BYTES} bytes; check aborted"
@@ -579,9 +750,11 @@ def _check_command_exit(params: dict[str, Any], root: Path) -> CheckResult:
     if (
         not isinstance(command, list)
         or not command
-        or not all(isinstance(part, str) and part for part in command)
+        or not all(isinstance(part, str) and part and "\x00" not in part for part in command)
     ):
-        raise _ParamError("param 'command' must be a non-empty argv list of strings")
+        raise _ParamError(
+            "param 'command' must be a non-empty argv list of strings without NUL bytes"
+        )
     expected_exit = params.get("expected_exit", 0)
     if not isinstance(expected_exit, int) or isinstance(expected_exit, bool):
         raise _ParamError("param 'expected_exit' must be an integer")
@@ -615,13 +788,43 @@ def _check_pytest_run(params: dict[str, Any], root: Path) -> CheckResult:
     if not path.exists():
         return _unverifiable(f"{rel} is missing; cannot run pytest on it")
     # Isolate from workspace configuration a worker could plant:
-    # ancestor conftest.py files are cut off at the test path,
-    # ini addopts/pythonpath are overridden empty, plugin autoload
-    # and PYTEST_ADDOPTS are disabled. A conftest.py *inside* the
-    # test path still loads — that path must not be worker-writable.
+    # ``-I`` (isolated mode) keeps the workspace root off sys.path
+    # and ignores PYTHON* env, so a planted pytest.py/pytest
+    # package in the root cannot shadow the real pytest; shadow
+    # modules anywhere on the path to the tests are refused
+    # outright anyway, because pytest's prepend import mode puts
+    # the test basedir on sys.path. Ancestor conftest.py files
+    # are cut off at the test path, and a root conftest.py that
+    # would load for root-level tests is refused. Ini
+    # addopts/pythonpath are overridden empty, plugin autoload
+    # and PYTEST_ADDOPTS are disabled, and the test path carries
+    # a ``./`` prefix so a dash-named path (``--collect-only``)
+    # is a path, never an option. A conftest.py *inside* the
+    # test path still
+    # loads — that path must not be worker-writable.
+    test_dir = path if path.is_dir() else path.parent
+    chain = [root_resolved]
+    cursor = root_resolved
+    for part in test_dir.relative_to(root_resolved).parts:
+        cursor = cursor / part
+        chain.append(cursor)
+    for directory in chain:
+        if (directory / "pytest.py").exists() or (directory / "pytest").is_dir():
+            where = directory.relative_to(root_resolved)
+            return _unverifiable(
+                f"refusing to run pytest: shadow pytest module planted at {where}; "
+                "remove pytest.py/pytest from the workspace"
+            )
     confcutdir = rel if path.is_dir() else rel.parent
+    if confcutdir == Path(".") and (root_resolved / "conftest.py").exists():
+        return _unverifiable(
+            "refusing to run pytest: conftest.py in the workspace root would "
+            "load for root-level tests; move tests into a subdirectory or "
+            "remove the root conftest.py"
+        )
     argv = [
         sys.executable,
+        "-I",
         "-m",
         "pytest",
         "-q",
@@ -632,7 +835,7 @@ def _check_pytest_run(params: dict[str, Any], root: Path) -> CheckResult:
         "addopts=",
         "-o",
         "pythonpath=",
-        str(rel),
+        f"./{rel}",
     ]
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -685,10 +888,44 @@ def run_check(
     ``flaky_rerun=False`` runs the check exactly once with no
     automatic rerun; the appeal channel's machine review uses it
     to observe raw run-to-run consistency itself.
+
+    The never-raises contract is enforced by a final broad
+    ``except Exception``: malformed criteria (non-string/empty
+    ``contains``, NUL bytes in paths/argv, deeply nested params,
+    non-finite numbers, oversized inputs, …) are all
+    ``UNVERIFIABLE``, never an escaping ``TypeError``/
+    ``ValueError``/``RecursionError`` that would crash the
+    verifier and lose the verdicts already computed.
+    ``KeyboardInterrupt``/``SystemExit`` still propagate.
     """
+    try:
+        return _run_check(criterion, workspace_root, output, flaky_rerun=flaky_rerun)
+    except _ParamError as exc:
+        return _unverifiable(str(exc))
+    except OSError as exc:
+        return _unverifiable(f"cannot read workspace input: {exc}")
+    except Exception as exc:  # never-raises contract, see docstring
+        return _unverifiable(
+            f"check could not be executed: {type(exc).__name__}: {exc}"
+        )
+
+
+def _run_check(
+    criterion: AcceptanceCriterion,
+    workspace_root: Path,
+    output: str,
+    *,
+    flaky_rerun: bool,
+) -> CheckResult:
     if criterion.check_type is None:
         if criterion.contains is None:
             return _unverifiable("no machine check defined; needs LLM or human review")
+        if not isinstance(criterion.contains, str) or criterion.contains == "":
+            # Empty contains matches every output; non-string is a
+            # malformed checklist. Both fail closed, never pass.
+            return _unverifiable("contains must be a non-empty string")
+        if not isinstance(output, str):
+            return _unverifiable("worker output is not text; cannot check contains")
         if criterion.contains in output:
             return _pass(f"output contains {criterion.contains!r}")
         return _fail(f"output does not contain {criterion.contains!r}")
@@ -698,38 +935,34 @@ def run_check(
             f"unknown check type {criterion.check_type!r}; supported: {sorted(CHECK_TYPES)}"
         )
     params = dict(criterion.params or {})
-    try:
-        _reject_unknown_keys(params, _ALLOWED_PARAMS[criterion.check_type], criterion.check_type)
-        result = handler(params, workspace_root)
-        if (
-            flaky_rerun
-            and criterion.check_type in _COMMAND_CHECK_TYPES
-            and result.status is CheckStatus.FAIL
-        ):
-            # Flaky semantics: rerun once. Consistent failure is a
-            # true FAIL; anything else means the check itself is
-            # unstable, so the criterion is quarantined out of the
-            # verdict (neither pass nor fail) and the ticket is
-            # judged on its remaining criteria.
-            rerun = handler(params, workspace_root)
-            if rerun.status is CheckStatus.FAIL:
-                return CheckResult(
-                    CheckStatus.FAIL,
-                    f"{result.evidence} [rerun also failed: {rerun.evidence}]",
-                    reruns=1,
-                )
+    _reject_unknown_keys(params, _ALLOWED_PARAMS[criterion.check_type], criterion.check_type)
+    result = handler(params, workspace_root)
+    if (
+        flaky_rerun
+        and criterion.check_type in _COMMAND_CHECK_TYPES
+        and result.status is CheckStatus.FAIL
+    ):
+        # Flaky semantics: rerun once. Consistent failure is a
+        # true FAIL; anything else means the check itself is
+        # unstable, so the criterion is quarantined out of the
+        # verdict (neither pass nor fail) and the ticket is
+        # judged on its remaining criteria (a quarantined hidden
+        # criterion still blocks release; see verifier).
+        rerun = handler(params, workspace_root)
+        if rerun.status is CheckStatus.FAIL:
             return CheckResult(
-                CheckStatus.QUARANTINED,
-                f"flaky_suspected: first run failed ({result.evidence}), "
-                f"rerun gave {rerun.status.value} ({rerun.evidence}); "
-                "criterion quarantined, judged on remaining criteria",
+                CheckStatus.FAIL,
+                f"{result.evidence} [rerun also failed: {rerun.evidence}]",
                 reruns=1,
             )
-        return result
-    except _ParamError as exc:
-        return _unverifiable(str(exc))
-    except OSError as exc:
-        return _unverifiable(f"cannot read workspace input: {exc}")
+        return CheckResult(
+            CheckStatus.QUARANTINED,
+            f"flaky_suspected: first run failed ({result.evidence}), "
+            f"rerun gave {rerun.status.value} ({rerun.evidence}); "
+            "criterion quarantined, judged on remaining criteria",
+            reruns=1,
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -768,10 +1001,30 @@ _SCHEMA_KEYWORDS = frozenset(
 _SCHEMA_TYPES = frozenset({"string", "integer", "number", "boolean", "object", "array", "null"})
 
 
-def _validate_schema(schema: Any, where: str) -> str | None:
+def _contains_non_finite(value: Any, depth: int = 0) -> bool:
+    """Iterative-ish scan of const/enum payloads for nan/inf/depth."""
+    if depth > _MAX_SCHEMA_DEPTH:
+        return True
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, list):
+        return any(_contains_non_finite(v, depth + 1) for v in value)
+    if isinstance(value, dict):
+        return any(_contains_non_finite(v, depth + 1) for v in value.values())
+    return False
+
+
+def _validate_schema(schema: Any, where: str, depth: int = 0) -> str | None:
     """Return a problem description, or None if the schema is in-subset."""
+    if depth > _MAX_SCHEMA_DEPTH:
+        return f"{where}: schema nesting exceeds {_MAX_SCHEMA_DEPTH} levels"
     if not isinstance(schema, dict):
         return f"{where}: schema must be an object"
+    if not schema:
+        # {} accepts every value; as an acceptance check it is
+        # vacuous and must fail closed like csv_assert with no
+        # assertions.
+        return f"{where}: empty schema is vacuous"
     unknown = set(schema) - _SCHEMA_KEYWORDS
     if unknown:
         return f"{where}: unsupported keyword(s) {sorted(unknown)}"
@@ -780,6 +1033,10 @@ def _validate_schema(schema: Any, where: str) -> str | None:
         return f"{where}: unsupported type {type_!r} (single type name only)"
     if "enum" in schema and (not isinstance(schema["enum"], list) or not schema["enum"]):
         return f"{where}: 'enum' must be a non-empty list"
+    if "enum" in schema and _contains_non_finite(schema["enum"]):
+        return f"{where}: 'enum' must not contain non-finite numbers or excess nesting"
+    if "const" in schema and _contains_non_finite(schema["const"]):
+        return f"{where}: 'const' must not contain non-finite numbers or excess nesting"
     if "required" in schema and (
         not isinstance(schema["required"], list)
         or not all(isinstance(r, str) for r in schema["required"])
@@ -793,15 +1050,15 @@ def _validate_schema(schema: Any, where: str) -> str | None:
         ):
             return f"{where}: {key!r} must be a non-negative integer"
     for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
-        if key in schema and not _is_number(schema[key]):
-            return f"{where}: {key!r} must be a number"
+        if key in schema and not _is_finite_number(schema[key]):
+            return f"{where}: {key!r} must be a finite number"
     if "multipleOf" in schema and (
-        not _is_number(schema["multipleOf"]) or schema["multipleOf"] <= 0
+        not _is_finite_number(schema["multipleOf"]) or schema["multipleOf"] <= 0
     ):
-        return f"{where}: 'multipleOf' must be a positive number"
+        return f"{where}: 'multipleOf' must be a positive finite number"
     if "pattern" in schema:
-        if not isinstance(schema["pattern"], str):
-            return f"{where}: 'pattern' must be a string"
+        if not isinstance(schema["pattern"], str) or len(schema["pattern"]) > _MAX_PATTERN_CHARS:
+            return f"{where}: 'pattern' must be a string of at most {_MAX_PATTERN_CHARS} chars"
         try:
             re.compile(schema["pattern"])
         except re.error as exc:
@@ -810,11 +1067,11 @@ def _validate_schema(schema: Any, where: str) -> str | None:
     if not isinstance(properties, dict):
         return f"{where}: 'properties' must be an object"
     for name, subschema in properties.items():
-        problem = _validate_schema(subschema, f"{where}.properties.{name}")
+        problem = _validate_schema(subschema, f"{where}.properties.{name}", depth + 1)
         if problem:
             return problem
     if "items" in schema:
-        problem = _validate_schema(schema["items"], f"{where}.items")
+        problem = _validate_schema(schema["items"], f"{where}.items", depth + 1)
         if problem:
             return problem
     for key in ("allOf", "anyOf", "oneOf"):
@@ -822,11 +1079,11 @@ def _validate_schema(schema: Any, where: str) -> str | None:
             if not isinstance(schema[key], list) or not schema[key]:
                 return f"{where}: {key!r} must be a non-empty list of schemas"
             for i, subschema in enumerate(schema[key]):
-                problem = _validate_schema(subschema, f"{where}.{key}[{i}]")
+                problem = _validate_schema(subschema, f"{where}.{key}[{i}]", depth + 1)
                 if problem:
                     return problem
     if "not" in schema:
-        return _validate_schema(schema["not"], f"{where}.not")
+        return _validate_schema(schema["not"], f"{where}.not", depth + 1)
     return None
 
 
@@ -866,7 +1123,65 @@ def _json_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
-def _schema_errors(value: Any, schema: dict[str, Any], where: str) -> list[str]:
+@dataclass
+class _SchemaEval:
+    """Shared state for one json_schema evaluation: cwd + deadline."""
+
+    root: Path
+    deadline: float
+
+
+_PATTERN_SCRIPT = (
+    "import json,re,sys;"
+    "pattern,value=json.load(sys.stdin);"
+    "sys.exit(0 if re.search(pattern,value) else 1)"
+)
+
+
+def _pattern_search(pattern: str, value: str, evaluation: _SchemaEval) -> bool:
+    """re.search under a deadline, in an isolated subprocess.
+
+    The pattern is operator-written but the value is worker
+    output: a crafted string can drive a backtracking pattern
+    into exponential time (ReDoS) and hang the verifier, and
+    stdlib ``re`` has no timeout. Running the match in a
+    subprocess bounds it; a timeout raises _ParamError so the
+    check is UNVERIFIABLE (fail closed), never a hang or a pass.
+    """
+    if len(value) > _MAX_PATTERN_VALUE_CHARS:
+        raise _ParamError(
+            f"value of {len(value)} chars exceeds the {_MAX_PATTERN_VALUE_CHARS}-char "
+            "pattern-matching cap"
+        )
+    remaining = evaluation.deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ParamError("json_schema evaluation exceeded its deadline")
+    timeout = min(_PATTERN_TIMEOUT_SECONDS, remaining)
+    payload = json.dumps([pattern, value]).encode("utf-8")
+    try:
+        exit_code, _stdout, _stderr, timed_out = _run_argv(
+            [sys.executable, "-I", "-c", _PATTERN_SCRIPT],
+            evaluation.root,
+            timeout,
+            input_bytes=payload,
+        )
+    except (OSError, _OutputLimitError) as exc:
+        raise _ParamError(f"pattern matching could not run: {exc}") from exc
+    if timed_out:
+        raise _ParamError(
+            f"pattern matching timed out after {timeout}s (possible ReDoS); "
+            "check is unverifiable"
+        )
+    if exit_code not in (0, 1):
+        raise _ParamError(f"pattern matching failed with exit {exit_code}")
+    return exit_code == 0
+
+
+def _schema_errors(
+    value: Any, schema: dict[str, Any], where: str, evaluation: _SchemaEval
+) -> list[str]:
+    if time.monotonic() > evaluation.deadline:
+        raise _ParamError("json_schema evaluation exceeded its deadline")
     errors: list[str] = []
     if "const" in schema and not _json_equal(value, schema["const"]):
         errors.append(f"{where}: {value!r} != const {schema['const']!r}")
@@ -886,15 +1201,20 @@ def _schema_errors(value: Any, schema: dict[str, Any], where: str) -> list[str]:
             if key in schema and not test:
                 errors.append(f"{where}: {value} violates {key} {schema[key]}")
         if "multipleOf" in schema:
-            quotient = value / schema["multipleOf"]
-            if not math.isclose(quotient, round(quotient), rel_tol=1e-9):
+            try:
+                quotient = value / schema["multipleOf"]
+            except OverflowError:
+                quotient = math.inf
+            if not math.isfinite(quotient) or not math.isclose(
+                quotient, round(quotient), rel_tol=1e-9
+            ):
                 errors.append(f"{where}: {value} not a multiple of {schema['multipleOf']}")
     if isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append(f"{where}: shorter than minLength {schema['minLength']}")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{where}: longer than maxLength {schema['maxLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not _pattern_search(schema["pattern"], value, evaluation):
             errors.append(f"{where}: {value!r} does not match pattern {schema['pattern']!r}")
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
@@ -903,7 +1223,9 @@ def _schema_errors(value: Any, schema: dict[str, Any], where: str) -> list[str]:
             errors.append(f"{where}: more than maxItems {schema['maxItems']}")
         if "items" in schema:
             for i, item in enumerate(value):
-                errors.extend(_schema_errors(item, schema["items"], f"{where}[{i}]"))
+                errors.extend(_schema_errors(item, schema["items"], f"{where}[{i}]", evaluation))
+                if len(errors) >= _MAX_SCHEMA_ERRORS:
+                    return errors[:_MAX_SCHEMA_ERRORS]
     if isinstance(value, dict):
         if "minProperties" in schema and len(value) < schema["minProperties"]:
             errors.append(f"{where}: fewer than minProperties {schema['minProperties']}")
@@ -915,19 +1237,31 @@ def _schema_errors(value: Any, schema: dict[str, Any], where: str) -> list[str]:
         properties = schema.get("properties", {})
         for name, subschema in properties.items():
             if name in value:
-                errors.extend(_schema_errors(value[name], subschema, f"{where}.{name}"))
+                errors.extend(
+                    _schema_errors(value[name], subschema, f"{where}.{name}", evaluation)
+                )
+                if len(errors) >= _MAX_SCHEMA_ERRORS:
+                    return errors[:_MAX_SCHEMA_ERRORS]
         if schema.get("additionalProperties") is False:
             extra = sorted(set(value) - set(properties))
             if extra:
                 errors.append(f"{where}: additional properties not allowed: {extra}")
     for i, subschema in enumerate(schema.get("allOf", [])):
-        errors.extend(_schema_errors(value, subschema, f"{where} (allOf[{i}])"))
-    if "anyOf" in schema and all(_schema_errors(value, sub, where) for sub in schema["anyOf"]):
+        errors.extend(
+            _schema_errors(value, subschema, f"{where} (allOf[{i}])", evaluation)
+        )
+        if len(errors) >= _MAX_SCHEMA_ERRORS:
+            return errors[:_MAX_SCHEMA_ERRORS]
+    if "anyOf" in schema and all(
+        _schema_errors(value, sub, where, evaluation) for sub in schema["anyOf"]
+    ):
         errors.append(f"{where}: matches none of anyOf")
     if "oneOf" in schema:
-        matches = sum(1 for sub in schema["oneOf"] if not _schema_errors(value, sub, where))
+        matches = sum(
+            1 for sub in schema["oneOf"] if not _schema_errors(value, sub, where, evaluation)
+        )
         if matches != 1:
             errors.append(f"{where}: matches {matches} of oneOf, expected exactly 1")
-    if "not" in schema and not _schema_errors(value, schema["not"], where):
+    if "not" in schema and not _schema_errors(value, schema["not"], where, evaluation):
         errors.append(f"{where}: matches the 'not' schema")
     return errors

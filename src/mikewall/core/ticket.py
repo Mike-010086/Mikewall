@@ -27,6 +27,7 @@ from enum import StrEnum
 from typing import Any
 
 from mikewall.core.budget import Budget
+from mikewall.errors import MikewallError
 
 
 class TicketStatus(StrEnum):
@@ -119,7 +120,7 @@ _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
 MIN_CHECKLIST_SALT_LENGTH = 16
 
 
-class InvalidTransitionError(ValueError):
+class InvalidTransitionError(MikewallError, ValueError):
     """Raised when a ticket is moved between states illegally."""
 
 
@@ -173,8 +174,14 @@ class AcceptanceCriterion:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
 
     def __post_init__(self) -> None:
-        if not self.description.strip():
+        if not isinstance(self.description, str) or not self.description.strip():
             raise ValueError("acceptance criterion description must not be empty")
+        if self.contains is not None and (
+            not isinstance(self.contains, str) or self.contains == ""
+        ):
+            # Empty contains matches every output (vacuous pass);
+            # a non-string contains is a malformed checklist.
+            raise ValueError("criterion contains must be a non-empty string")
         if self.contains is not None and self.check_type is not None:
             raise ValueError("criterion must use either 'contains' or 'check_type', not both")
         if self.params is not None and not isinstance(self.params, Mapping):
@@ -183,7 +190,11 @@ class AcceptanceCriterion:
             # Deep-copy so later mutation of the caller's dict — or
             # of nested structures inside it (schema, aggregates) —
             # cannot rewrite a frozen checklist.
-            object.__setattr__(self, "params", copy.deepcopy(dict(self.params)))
+            try:
+                copied = copy.deepcopy(dict(self.params))
+            except RecursionError as exc:
+                raise ValueError("criterion params are nested too deeply") from exc
+            object.__setattr__(self, "params", copied)
         # Accept the plain strings "public" / "hidden" as a courtesy.
         object.__setattr__(self, "visibility", Visibility(self.visibility))
         if not str(self.id).strip():

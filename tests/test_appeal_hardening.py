@@ -726,8 +726,9 @@ def test_m1_verifier_identity_and_tautology_refused(tmp_path: Path) -> None:
                 revised_criterion=revised,
             ),
         )
+    # contains="" is refused at criterion construction now, so
+    # only the file_exists tautology can reach adjudication.
     for tautology in (
-        AcceptanceCriterion("anything", contains="", id="bad"),
         AcceptanceCriterion(
             "exists", check_type="file_exists", params={"path": "."}, id="bad"
         ),

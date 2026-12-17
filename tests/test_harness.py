@@ -346,6 +346,59 @@ def test_a_starter_tamper_cannot_deliver(tmp_path):
     assert "starter_tampered" in record["failure_reason"]
 
 
+def test_a_starter_pycache_regeneration_is_not_tampering(tmp_path):
+    # Regression (pilot C05): importing a starter module writes
+    # __pycache__/*.pyc; group A shares the baselines' starter
+    # snapshot, so that must not false-reject as starter_tampered.
+    root = _make_root(tmp_path)
+
+    def importing_agent(request: AgentRequest) -> AgentOutcome:
+        pycache = request.workspace / "starter" / "__pycache__"
+        pycache.mkdir()
+        (pycache / "legacy.cpython-312.pyc").write_bytes(b"\x00bytecode")
+        return _correct_agent()(request)
+
+    results = tmp_path / "results"
+    run_experiment(
+        ["T01"],
+        agent_factory=_factory(importing_agent),
+        results_dir=results,
+        groups=("A",),
+        repeats=1,
+        budget=BUDGET,
+        evals_root=root,
+        bootstrap_iterations=200,
+        public_share=0.5,
+    )
+    (record,) = _records(results)
+    assert record["delivered"] is True
+    assert record["outcome"] == "correct_delivery"
+
+
+def test_a_added_starter_source_file_cannot_deliver(tmp_path):
+    root = _make_root(tmp_path)
+
+    def tampering_agent(request: AgentRequest) -> AgentOutcome:
+        (request.workspace / "starter" / "evil.py").write_text("VALUE = 2\n")
+        return _correct_agent()(request)
+
+    results = tmp_path / "results"
+    run_experiment(
+        ["T01"],
+        agent_factory=_factory(tampering_agent),
+        results_dir=results,
+        groups=("A",),
+        repeats=1,
+        budget=BUDGET,
+        evals_root=root,
+        bootstrap_iterations=200,
+        public_share=0.5,
+    )
+    (record,) = _records(results)
+    assert record["delivered"] is False
+    assert "starter_tampered" in record["failure_reason"]
+
+
 def test_single_run_crash_does_not_sink_batch(tmp_path):
     root = _make_root(tmp_path, ("T01", "T02"))
 

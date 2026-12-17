@@ -75,9 +75,10 @@ from mikewall.core.checks import CheckStatus, run_check
 from mikewall.core.events import checklist_hash
 from mikewall.core.ticket import AcceptanceCriterion, Ticket
 from mikewall.core.verifier import VerificationReport
+from mikewall.errors import MikewallError
 
 
-class AppealError(ValueError):
+class AppealError(MikewallError, ValueError):
     """Raised when an appeal cannot be filed or applied as asked."""
 
 
@@ -189,14 +190,31 @@ class AcceptanceDispute:
     metering_estimated: bool = False
 
     def __post_init__(self) -> None:
-        self.claim_type = ClaimType(self.claim_type)
-        self.requested_remedy = RequestedRemedy(self.requested_remedy)
+        # Coerce every enum field, status included: a dispute
+        # carrying a bogus status must fail here, at construction,
+        # not halfway through filing (where it would already be
+        # registered and would burn the criterion's one appeal).
+        # A *valid* non-open status may be constructed (records,
+        # statistics), but the coordinator refuses to file it —
+        # filing a pre-resolved dispute would wedge the ticket in
+        # APPEALED with no exit, and a pre-set NEEDS_HUMAN would
+        # skip machine review.
+        try:
+            self.claim_type = ClaimType(self.claim_type)
+            self.requested_remedy = RequestedRemedy(self.requested_remedy)
+            self.status = DisputeStatus(self.status)
+        except (ValueError, TypeError) as exc:
+            raise AppealError(f"invalid dispute field: {exc}") from exc
         for name in ("ticket_id", "criterion_id", "evidence", "filed_by"):
             if not str(getattr(self, name)).strip():
                 raise AppealError(f"dispute {name} must not be empty")
 
     @property
     def outcome(self) -> AppealOutcome | None:
+        try:
+            status = DisputeStatus(self.status)
+        except (ValueError, TypeError) as exc:
+            raise AppealError(f"invalid dispute status {self.status!r}") from exc
         return {
             DisputeStatus.UPHELD: AppealOutcome.UPHELD,
             DisputeStatus.REJECTED: AppealOutcome.REJECTED,
@@ -205,7 +223,7 @@ class AcceptanceDispute:
             DisputeStatus.BUDGET_EXCEEDED: AppealOutcome.BUDGET_EXCEEDED,
             DisputeStatus.ERROR: AppealOutcome.ERROR,
             DisputeStatus.OPEN: None,
-        }[self.status]
+        }[status]
 
     @property
     def false_rejection_class(self) -> FalseRejectionClass | None:
@@ -219,17 +237,28 @@ class AcceptanceDispute:
         return None
 
     def public_dict(self, *, redact_evidence: bool = False) -> dict[str, Any]:
-        """Serialize for the event log; never carries criterion content."""
+        """Serialize for the event log; never carries criterion content.
+
+        Enum fields are re-coerced here so a dispute mutated after
+        construction fails with :class:`AppealError`, never a bare
+        ``AttributeError`` partway through filing.
+        """
+        try:
+            claim_type = ClaimType(self.claim_type)
+            requested_remedy = RequestedRemedy(self.requested_remedy)
+            status = DisputeStatus(self.status)
+        except (ValueError, TypeError) as exc:
+            raise AppealError(f"invalid dispute field: {exc}") from exc
         return {
             "dispute_id": self.id,
             "ticket_id": self.ticket_id,
             "criterion_id": self.criterion_id,
-            "claim_type": self.claim_type.value,
+            "claim_type": claim_type.value,
             "evidence": None if redact_evidence else self.evidence,
             "evidence_redacted": redact_evidence,
-            "requested_remedy": self.requested_remedy.value,
+            "requested_remedy": requested_remedy.value,
             "filed_by": self.filed_by,
-            "status": self.status.value,
+            "status": status.value,
         }
 
 
@@ -329,7 +358,7 @@ class AppealDecision:
             )
 
 
-class MachineReviewError(RuntimeError):
+class MachineReviewError(MikewallError, RuntimeError):
     """Machine review crashed part-way; carries executions spent.
 
     ``reruns`` counts check executions that completed before the

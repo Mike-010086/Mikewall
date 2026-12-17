@@ -80,6 +80,7 @@ from mikewall.core.verifier import (
     Verifier,
 )
 from mikewall.core.worker import Worker, WorkerRun, render_ticket_prompt
+from mikewall.errors import LLMError, MikewallError
 
 __all__ = [
     "AcceptanceCriterion",
@@ -107,6 +108,8 @@ __all__ = [
     "CriterionVerdict",
     "InvalidTransitionError",
     "LLMClient",
+    "LLMError",
+    "MikewallError",
     "LLMResponse",
     "Message",
     "MockLLM",

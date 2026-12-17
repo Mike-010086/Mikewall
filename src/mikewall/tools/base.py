@@ -13,8 +13,10 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
+from mikewall.errors import MikewallError
 
-class ToolError(Exception):
+
+class ToolError(MikewallError):
     """A tool failed in a way the model should hear about and retry."""
 
 

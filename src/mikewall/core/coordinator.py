@@ -116,6 +116,7 @@ import hashlib
 import os
 import re
 import stat
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -338,6 +339,26 @@ class SimpleCoordinator:
         self._restored_seq: dict[str, int] = {}
         self._verdict_statuses: dict[str, dict[str, str]] = {}
         self._hidden_not_passed: dict[str, int] = {}
+        # Per-ticket locks serializing the appeal channel
+        # (file / resolve / adjudicate) on this coordinator:
+        # the appealed-check, adjudication, and state landing
+        # must be one critical section, or two threads resolving
+        # the same dispute both pass the check and both write
+        # APPEAL_RESOLVED. RLock so an adjudicator callback that
+        # re-enters on the same thread does not self-deadlock.
+        # This serializes one coordinator instance; two
+        # coordinators sharing a log still rely on the log's
+        # append lock for chain integrity.
+        self._ticket_locks: dict[str, threading.RLock] = {}
+        self._ticket_locks_guard = threading.Lock()
+
+    def _ticket_lock(self, ticket_id: str) -> threading.RLock:
+        with self._ticket_locks_guard:
+            lock = self._ticket_locks.get(ticket_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._ticket_locks[ticket_id] = lock
+            return lock
 
     # -- event helpers -------------------------------------------------
 
@@ -549,6 +570,27 @@ class SimpleCoordinator:
         return {"budget_usage": ledger.usage.as_dict()} if ledger is not None else {}
 
     # -- guards ----------------------------------------------------------
+
+    @staticmethod
+    def _validate_filable_dispute(dispute: AcceptanceDispute) -> None:
+        """Refuse a dispute that cannot be filed, before any mutation.
+
+        Construction already coerces the enum fields, but a
+        dispute mutated afterwards must fail here — with
+        :class:`AppealError`, before registration or any event —
+        not halfway through filing. Only ``OPEN`` is filable.
+        """
+        try:
+            dispute.claim_type = ClaimType(dispute.claim_type)
+            dispute.requested_remedy = RequestedRemedy(dispute.requested_remedy)
+            dispute.status = DisputeStatus(dispute.status)
+        except (ValueError, TypeError) as exc:
+            raise AppealError(f"invalid dispute field: {exc}") from exc
+        if dispute.status is not DisputeStatus.OPEN:
+            raise AppealError(
+                f"dispute {dispute.id} is {dispute.status.value}, not open; "
+                "only an open dispute can be filed"
+            )
 
     @staticmethod
     def _validate_unique_ids(ticket: Ticket) -> None:
@@ -1407,8 +1449,9 @@ class SimpleCoordinator:
         coordinator instance are restored as placeholders.
         """
         if ticket_id is not None:
-            self._restore(None, ticket_id)
-            return list(self._disputes.get(ticket_id, []))
+            with self._ticket_lock(ticket_id):
+                self._restore(None, ticket_id)
+                return list(self._disputes.get(ticket_id, []))
         return [d for filed in self._disputes.values() for d in filed]
 
     def appeal_stats(self, ticket_id: str | None = None) -> dict:
@@ -1421,6 +1464,12 @@ class SimpleCoordinator:
         return stats
 
     def file_appeal(self, ticket: Ticket, dispute: AcceptanceDispute) -> AcceptanceDispute:
+        with self._ticket_lock(ticket.id):
+            return self._file_appeal_locked(ticket, dispute)
+
+    def _file_appeal_locked(
+        self, ticket: Ticket, dispute: AcceptanceDispute
+    ) -> AcceptanceDispute:
         """File a dispute against one criterion of a REJECTED ticket.
 
         The same criterion on the same ticket may be appealed only
@@ -1434,7 +1483,15 @@ class SimpleCoordinator:
         referenced by id only and the filer's evidence is redacted
         from the event log. The delivery fingerprint is recorded
         so mid-appeal workspace changes are marked at re-judgement.
+
+        Only an ``OPEN`` dispute may be filed. A pre-resolved
+        dispute (upheld/rejected/quarantined/budget/error) would
+        wedge the ticket in APPEALED with no exit, and a pre-set
+        ``NEEDS_HUMAN`` would skip machine review; both are
+        refused before anything is registered or logged, so a
+        refused filing never burns the criterion's one appeal.
         """
+        self._validate_filable_dispute(dispute)
         self._restore(ticket, ticket.id)
         self._validate_unique_ids(ticket)
         if dispute.ticket_id != ticket.id:
@@ -1501,8 +1558,12 @@ class SimpleCoordinator:
             raise AppealError(
                 f"criterion {dispute.criterion_id} on ticket {ticket.id}: {refusal}"
             )
-        self._disputes.setdefault(ticket.id, []).append(dispute)
+        # Compute everything fallible before registering: a
+        # failure here must not leave the dispute recorded (which
+        # would burn the criterion's one appeal).
         fingerprint = self._delivery_fingerprint(ticket)
+        payload = dispute.public_dict(redact_evidence=criterion.is_hidden)
+        self._disputes.setdefault(ticket.id, []).append(dispute)
         self._fingerprints[dispute.id] = fingerprint
         ledger = self._ledger(ticket, seed_result=True)
         if ledger is not None and not ledger.status().ok:
@@ -1516,7 +1577,7 @@ class SimpleCoordinator:
             ticket,
             EventType.APPEAL_FILED,
             {
-                **dispute.public_dict(redact_evidence=criterion.is_hidden),
+                **payload,
                 "delivery_fingerprint": fingerprint,
                 **self._budget_payload(ticket),
             },
@@ -1562,6 +1623,12 @@ class SimpleCoordinator:
         return None
 
     def resolve_appeal(
+        self, ticket: Ticket, dispute: AcceptanceDispute
+    ) -> VerificationReport | None:
+        with self._ticket_lock(ticket.id):
+            return self._resolve_appeal_locked(ticket, dispute)
+
+    def _resolve_appeal_locked(
         self, ticket: Ticket, dispute: AcceptanceDispute
     ) -> VerificationReport | None:
         """Adjudicate a filed dispute: machine review, then adjudicator.
@@ -1734,6 +1801,12 @@ class SimpleCoordinator:
     def adjudicate_appeal(
         self, ticket: Ticket, dispute: AcceptanceDispute, decision: AppealDecision
     ) -> VerificationReport | None:
+        with self._ticket_lock(ticket.id):
+            return self._adjudicate_appeal_locked(ticket, dispute, decision)
+
+    def _adjudicate_appeal_locked(
+        self, ticket: Ticket, dispute: AcceptanceDispute, decision: AppealDecision
+    ) -> VerificationReport | None:
         """Apply a human/adjudicator ruling to an appealed dispute.
 
         The decision is fully validated before anything is
@@ -1847,9 +1920,39 @@ class SimpleCoordinator:
         filed = self._disputes.get(ticket.id, [])
         if dispute not in filed:
             # Adopt the original dispute object in place of its
-            # log-restored placeholder (coordinator restart).
+            # log-restored placeholder (coordinator restart) —
+            # only if it is the same dispute the log recorded.
+            # Matching on id alone would let a same-id dispute
+            # against a different criterion (or with a different
+            # claim/remedy/filer) swap the appeal's target after
+            # a restart. Evidence is not compared: the log
+            # redacts it for hidden criteria. The placeholder's
+            # status is the log's truth and wins over whatever
+            # the presented object claims, so adoption can
+            # neither resurrect a resolved dispute nor skip
+            # machine review with a pre-set NEEDS_HUMAN.
             for index, placeholder in enumerate(filed):
                 if placeholder.id == dispute.id:
+                    mismatched = [
+                        name
+                        for name in (
+                            "ticket_id",
+                            "criterion_id",
+                            "claim_type",
+                            "requested_remedy",
+                            "filed_by",
+                        )
+                        if getattr(dispute, name) != getattr(placeholder, name)
+                    ]
+                    if mismatched:
+                        raise AppealError(
+                            f"dispute {dispute.id} does not match the filed "
+                            f"appeal recorded in the log ({', '.join(mismatched)} "
+                            "differ); refusing to adopt it"
+                        )
+                    dispute.status = placeholder.status
+                    if placeholder.adjudicator_id is not None:
+                        dispute.adjudicator_id = placeholder.adjudicator_id
                     filed[index] = dispute
                     break
             else:

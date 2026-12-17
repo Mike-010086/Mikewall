@@ -42,6 +42,7 @@ import copy
 import hashlib
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -49,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from mikewall.core.ticket import MIN_CHECKLIST_SALT_LENGTH, Ticket, TicketStatus
+from mikewall.errors import MikewallError
 
 GENESIS_HASH = "0" * 64
 
@@ -72,7 +74,7 @@ class EventType(StrEnum):
     APPROVAL_DECIDED = "approval_decided"  # reserved: approval gate
 
 
-class EventLogError(RuntimeError):
+class EventLogError(MikewallError, RuntimeError):
     """Raised when the log's hash chain or sequence is broken."""
 
 
@@ -173,14 +175,26 @@ def checklist_hash(ticket: Ticket) -> str:
 
 
 class EventLog:
-    """Append-only, hash-chained log of ticket lifecycle events."""
+    """Append-only, hash-chained log of ticket lifecycle events.
+
+    One instance is safe to share across threads: appends (and
+    reads of the chain) are serialized by a lock, so concurrent
+    writers cannot fork the hash chain or duplicate a sequence
+    number. Separate instances/processes on one SQLite file keep
+    the single-writer guard in :meth:`append` — the loser is
+    refused and must reopen, never silently forked.
+    """
 
     def __init__(self, path: str | Path | None = None) -> None:
         self._events: list[TicketEvent] = []
         self._closed = False
+        # Serializes every access to _events / _connection. The
+        # SQLite connection is only ever touched under this lock,
+        # which is what makes check_same_thread=False safe here.
+        self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
         if path is not None:
-            self._connection = sqlite3.connect(str(path))
+            self._connection = sqlite3.connect(str(path), check_same_thread=False)
             self._connection.execute(
                 "CREATE TABLE IF NOT EXISTS events ("
                 "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -223,7 +237,24 @@ class EventLog:
         *,
         at: datetime | None = None,
     ) -> TicketEvent:
-        """Append one event and return it. Payload must be JSON data."""
+        """Append one event and return it. Payload must be JSON data.
+
+        Thread-safe: reading the previous hash, assigning the
+        sequence number, and recording the event happen in one
+        critical section, so concurrent appends on one instance
+        extend a single chain instead of forking it.
+        """
+        with self._lock:
+            return self._append_locked(ticket_id, type_, payload, at=at)
+
+    def _append_locked(
+        self,
+        ticket_id: str,
+        type_: EventType,
+        payload: dict[str, Any] | None = None,
+        *,
+        at: datetime | None = None,
+    ) -> TicketEvent:
         if self._closed:
             raise EventLogError("event log is closed; refusing to append to memory only")
         # Deep-copy: later mutation of the caller's dict must not
@@ -286,13 +317,15 @@ class EventLog:
         Anchor this outside the log to make tail truncation and
         whole-chain rewrites detectable.
         """
-        return self._events[-1].hash if self._events else GENESIS_HASH
+        with self._lock:
+            return self._events[-1].hash if self._events else GENESIS_HASH
 
     def events(self, ticket_id: str | None = None) -> list[TicketEvent]:
         """All events in order, optionally filtered to one ticket."""
-        if ticket_id is None:
-            return list(self._events)
-        return [event for event in self._events if event.ticket_id == ticket_id]
+        with self._lock:
+            if ticket_id is None:
+                return list(self._events)
+            return [event for event in self._events if event.ticket_id == ticket_id]
 
     def verify_chain(self) -> None:
         """Raise :class:`EventLogError` if history was rewritten.
@@ -300,8 +333,10 @@ class EventLog:
         Checks sequence continuity, prev-hash linkage, and that
         every stored hash recomputes from its contents.
         """
+        with self._lock:
+            events = list(self._events)
         prev_hash = GENESIS_HASH
-        for expected_seq, event in enumerate(self._events, start=1):
+        for expected_seq, event in enumerate(events, start=1):
             if event.seq != expected_seq:
                 raise EventLogError(f"event sequence gap: expected {expected_seq}, got {event.seq}")
             if event.prev_hash != prev_hash:
@@ -312,7 +347,8 @@ class EventLog:
 
     def dump_jsonl(self, path: str | Path) -> None:
         """Write the log as JSON lines (one event per line)."""
-        lines = [_canonical(event.to_dict()) for event in self._events]
+        with self._lock:
+            lines = [_canonical(event.to_dict()) for event in self._events]
         Path(path).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
     @classmethod
@@ -326,10 +362,11 @@ class EventLog:
         return log
 
     def close(self) -> None:
-        self._closed = True
-        if self._connection is not None:
-            self._connection.close()
-            self._connection = None
+        with self._lock:
+            self._closed = True
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
 
 @dataclass

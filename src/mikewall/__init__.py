@@ -63,6 +63,7 @@ from mikewall.core.verifier import (
     VerificationReport,
 )
 from mikewall.core.worker import Worker
+from mikewall.errors import LLMError, MikewallError
 
 __version__ = "0.1.0"
 
@@ -103,6 +104,8 @@ __all__ = [
     "EventLog",
     "EventType",
     "InvalidTransitionError",
+    "LLMError",
+    "MikewallError",
     "RuleBasedVerifier",
     "VerificationError",
     "SimpleCoordinator",

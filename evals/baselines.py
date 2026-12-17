@@ -70,7 +70,14 @@ is hash-snapshotted before the run and re-verified at every invocation
 and check-round boundary: an agent that modifies, adds, or removes
 starter inputs — or changes their permission bits, e.g. making a
 starter script executable — (directly, not just via returned files)
-fails the run as ``starter_tampered`` and cannot deliver. The comparison is at
+fails the run as ``starter_tampered`` and cannot deliver. The one
+exception is known-regenerable cache output (``__pycache__/*.pyc``
+and friends, same conservative whitelist as the coordinator's
+delivery fingerprint): merely importing a starter module writes
+bytecode there, and counting that as tampering false-rejects honest
+runs. Cache directories are never excluded wholesale — a source or
+data file hidden inside one is fingerprinted like any other starter
+file. The comparison is at
 boundaries, not continuous monitoring — tampering undone before the
 next boundary is not detected. The workspace is kept by default so the
 harness can score ``output/`` afterwards — the caller owns cleanup.
@@ -496,6 +503,106 @@ def _validate_task(task: EvalTask) -> EvalTask:
     return task
 
 
+#: Cache directories whose *known regenerable files* are excluded
+#: from the starter snapshot: importing a starter module (or running
+#: a check against it) writes bytecode/cache there, so hashing those
+#: files would false-reject honest runs as ``starter_tampered``. The
+#: directories are never excluded wholesale — a file that does not
+#: match the conservative whitelist in
+#: :func:`_is_regenerable_cache_file` is fingerprinted like any other
+#: starter file, at any depth, so a source/data file hidden in a
+#: cache directory cannot be added or edited unseen. Mirrors the
+#: coordinator's delivery-fingerprint whitelist
+#: (``mikewall.core.coordinator``); keep the two in step.
+_STARTER_CACHE_DIRS = frozenset(
+    {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+
+#: A cache version subdirectory (mypy ``3.12``, ruff ``0.17.7``).
+_CACHE_VERSION_DIR_RE = re.compile(r"\d+\.\d+(?:\.\d+)?(?:[.\-+].*)?")
+
+
+def _is_regenerable_cache_file(
+    cache_dir: str, parent_parts: tuple[str, ...], name: str
+) -> bool:
+    """Whether a regular file inside a cache dir is known-regenerable.
+
+    Conservative whitelist, by cache directory and position inside
+    it (``parent_parts`` is the file's directory relative to the
+    cache root). Anything not listed — an unrecognised name, an
+    unexpected nesting level, a bare ``.pyc`` outside
+    ``__pycache__`` (sourceless-importable, so never regenerable) —
+    returns ``False`` and is fingerprinted. Only regular files
+    qualify; symlinks are always fingerprinted, whatever they are
+    named.
+    """
+    if cache_dir == "__pycache__":
+        return not parent_parts and name.endswith((".pyc", ".pyo"))
+    if cache_dir == ".pytest_cache":
+        if not parent_parts:
+            return name in {"CACHEDIR.TAG", ".gitignore", "README.md"}
+        return parent_parts == ("v", "cache")
+    if cache_dir == ".mypy_cache":
+        if not parent_parts:
+            return name == ".gitignore"
+        return _CACHE_VERSION_DIR_RE.fullmatch(parent_parts[0]) is not None and (
+            name.endswith((".data.json", ".meta.json"))
+        )
+    if cache_dir == ".ruff_cache":
+        if not parent_parts:
+            return name in {"CACHEDIR.TAG", ".gitignore"}
+        return (
+            len(parent_parts) == 1
+            and _CACHE_VERSION_DIR_RE.fullmatch(parent_parts[0]) is not None
+            and name.isdigit()
+        )
+    return False
+
+
+def _is_cache_intermediate_dir(cache_dir: str, parts: tuple[str, ...]) -> bool:
+    """Whether a directory inside a cache dir is pure scaffolding.
+
+    Known intermediate directories (pytest's ``v/cache``, a
+    mypy/ruff version directory and the package directories under
+    it) carry no snapshot entry of their own, so cache regeneration
+    creating them is not tampering; their contents are still judged
+    file by file. Any other directory inside a cache dir is
+    fingerprinted normally.
+    """
+    if cache_dir == ".pytest_cache":
+        return parts in {("v",), ("v", "cache")}
+    if cache_dir == ".mypy_cache":
+        return (
+            bool(parts)
+            and _CACHE_VERSION_DIR_RE.fullmatch(parts[0]) is not None
+        )
+    if cache_dir == ".ruff_cache":
+        return len(parts) == 1 and (
+            _CACHE_VERSION_DIR_RE.fullmatch(parts[0]) is not None
+        )
+    return False
+
+
+def _cache_context(
+    ancestor_parts: tuple[str, ...],
+) -> tuple[str | None, tuple[str, ...]]:
+    """Cache context for an entry, from its ancestor directory names.
+
+    Returns ``(cache_dir, parent_parts)``: the innermost enclosing
+    cache directory (a cache-named directory resets the context,
+    mirroring the coordinator fingerprint) and the entry's directory
+    relative to that cache root. ``(None, ())`` outside any cache.
+    """
+    cache_dir: str | None = None
+    parent_parts: tuple[str, ...] = ()
+    for part in ancestor_parts:
+        if part in _STARTER_CACHE_DIRS:
+            cache_dir, parent_parts = part, ()
+        elif cache_dir is not None:
+            parent_parts = (*parent_parts, part)
+    return cache_dir, parent_parts
+
+
 def _starter_snapshot(workspace: Path) -> dict[str, tuple[str, ...]]:
     """Fingerprint every entry under ``workspace/starter/``.
 
@@ -503,7 +610,12 @@ def _starter_snapshot(workspace: Path) -> dict[str, tuple[str, ...]]:
     entries by kind — each with its permission bits — so
     modification, addition, removal, file-to-symlink swaps, and
     permission-only changes (``chmod``) all register as changes.
-    The ``starter/`` directory itself is included (``"."``).
+    The ``starter/`` directory itself is included (``"."``). The
+    only exclusions are known-regenerable cache files and their
+    scaffolding directories (see :data:`_STARTER_CACHE_DIRS`):
+    importing a starter module must not read as tampering, while a
+    source/data file added or edited anywhere — cache directory
+    included — still registers.
     """
     starter = workspace / "starter"
     snapshot: dict[str, tuple[str, ...]] = {}
@@ -520,12 +632,24 @@ def _starter_snapshot(workspace: Path) -> dict[str, tuple[str, ...]]:
     snapshot["."] = ("dir", mode_of(starter))
     for dirpath, dirnames, filenames in os.walk(starter, followlinks=False):
         base = Path(dirpath)
+        # Ancestor directory names of this level, relative to starter/.
+        ancestors = base.relative_to(starter).parts  # () at starter/ itself
+        cache_dir, parent_parts = _cache_context(ancestors)
         for name in list(dirnames):
             entry = base / name
             relative = entry.relative_to(starter).as_posix()
             if entry.is_symlink():
                 snapshot[relative] = ("symlink", mode_of(entry), os.readlink(entry))
                 dirnames.remove(name)  # never descend through a symlink
+            elif name in _STARTER_CACHE_DIRS:
+                # Cache root: no entry of its own (regeneration
+                # creating it is not tampering); contents are judged
+                # against the whitelist when the walk descends.
+                continue
+            elif cache_dir is not None and _is_cache_intermediate_dir(
+                cache_dir, (*parent_parts, name)
+            ):
+                continue
             else:
                 snapshot[relative] = ("dir", mode_of(entry))
         for name in filenames:
@@ -534,6 +658,10 @@ def _starter_snapshot(workspace: Path) -> dict[str, tuple[str, ...]]:
             if entry.is_symlink():
                 snapshot[relative] = ("symlink", mode_of(entry), os.readlink(entry))
             elif entry.is_file():
+                if cache_dir is not None and _is_regenerable_cache_file(
+                    cache_dir, parent_parts, name
+                ):
+                    continue
                 digest = hashlib.sha256(entry.read_bytes()).hexdigest()
                 snapshot[relative] = ("file", mode_of(entry), digest)
             else:

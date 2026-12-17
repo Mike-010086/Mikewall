@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 
 # The core is intentionally dependency-free: the LLM client speaks the
@@ -30,10 +31,15 @@ dependencies = []
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.urls]
-Homepage = "https://github.com/mikewall/mikewall"
+Homepage = "https://github.com/Mike-010086/Mikewall"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# PEP 561: ship the py.typed marker so type checkers use the
+# package's annotations instead of treating it as untyped.
+[tool.setuptools.package-data]
+mikewall = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -62,6 +62,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from mikewall.errors import MikewallError
+
 __all__ = [
     "DEFAULT_EXCLUDE_PATTERNS",
     "MARKER_FILENAME",
@@ -114,7 +116,7 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
 )
 
 
-class StagingError(RuntimeError):
+class StagingError(MikewallError, RuntimeError):
     """Staging/promote/discard refused; nothing was changed."""
 
 
