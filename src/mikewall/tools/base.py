@@ -9,8 +9,10 @@ the registry for the same reason — a buggy tool is an observation
 for the model, not a ticket crash. (``BaseException`` such as
 ``KeyboardInterrupt`` is never converted.)
 
-Permission tiers (read-only vs. side-effecting vs. dangerous) arrive
-with the approval gate in M3; the registry is where they will attach.
+Permission tiers (read-only vs. side-effecting vs. dangerous) are
+enforced by the approval gate (``mikewall.approval``) when tools are
+wired through ``GatedToolRegistry``; a plain registry does not
+intercept dangerous tools.
 """
 
 from __future__ import annotations

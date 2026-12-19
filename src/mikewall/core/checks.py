@@ -18,6 +18,17 @@ four-state result:
 
 Supported check types (v1):
 
+- ``exact_answer``  params: ``expected`` (a finite number or a
+  non-empty string), optional ``tolerance`` (numeric expected
+  only, default 0). The worker's whole final output — after
+  stripping whitespace, one optional ``答案:`` / ``answer:`` label,
+  and one trailing ``。``/``.`` — must be exactly that answer.
+  A numeric expected value requires the output to be a single
+  numeric literal equal within tolerance, so negation ("not 411
+  but 412"), extra numbers, and substring accidents ("4110") all
+  fail instead of passing. This is the reliable form for a known
+  final answer; the legacy ``contains`` substring check is not
+  (see below).
 - ``file_exists``   params: ``path``, optional ``kind``
   (``"file"`` | ``"dir"`` | ``"any"``, default ``"any"``).
 - ``file_hash``     params: ``path``, ``sha256`` (expected hex digest).
@@ -52,17 +63,19 @@ fails is rerun once. A consistent second failure is a true
 ``FAIL``. Inconsistent results (fail then pass, or fail then
 unverifiable) mark the check ``flaky_suspected`` and return
 ``QUARANTINED``: the criterion is isolated out of the verdict --
-counted as neither pass nor fail -- and the ticket is judged on
-its remaining criteria. Quarantine is not a pass: if every
-criterion is quarantined there is no evidence left, so the
-ticket must not be released as done (fail closed, see
-:class:`mikewall.core.verifier.VerificationReport`). A
-*hidden* quarantined criterion likewise blocks release: a
-worker who can toggle a hidden command check (state file,
-timing, randomness) must not be able to manufacture its own
-quarantine and walk past the hidden checklist — the criterion
-has to come back with a deterministic ``PASS`` on a rework
-round before the ticket can be done. The rerun
+counted as neither pass nor fail. Quarantine is not a pass, and
+what it does to release depends on criticality (see
+:class:`mikewall.core.verifier.VerificationReport`): a
+quarantined *critical* criterion (the default, public or hidden)
+blocks release — the ticket is rejected for rework and the
+criterion has to come back with a deterministic ``PASS`` before
+the ticket can be done, so a worker who can toggle a command
+check (state file, timing, randomness) cannot manufacture its
+own quarantine and walk past the checklist. Only an explicitly
+non-critical quarantined criterion may close as
+``CONDITIONAL_PASS``, never ``DONE`` and never reported as all
+criteria passed. If every criterion is quarantined there is no
+evidence left and the ticket is not released at all. The rerun
 doubles the cost of genuinely failing command checks; reruns are
 counted on the result (``CheckResult.reruns``) so the verifier
 can charge them to the ticket budget instead of hiding them.
@@ -94,8 +107,16 @@ path (or a ``conftest.py`` inside it) that the worker can rewrite
 is gameable. Put the tests that matter outside the worker's
 writable tree.
 
-The legacy ``contains`` criterion is executed as ``output_contains``;
-a criterion with no machine check at all is ``UNVERIFIABLE``.
+The legacy ``contains`` criterion is a plain substring test and
+is executed as such. Its limits are structural, not fixable by
+wording: negation passes ("not 411 but 412" contains "411"),
+substrings pass ("4110" and "x411y" contain "411"), and quoting
+the expected value in an explanation passes whether or not it is
+the answer. Use ``contains`` only when presence of a substring
+anywhere really is the acceptance condition; for a known final
+answer use ``exact_answer``, for a number in a deliverable file
+use ``numeric_assert``. A criterion with no machine check at all
+is ``UNVERIFIABLE``.
 Unknown ``params`` keys are likewise ``UNVERIFIABLE`` for every check
 type (each type defines its allowed key set): a misspelled or
 foreign-dialect param must never be silently ignored, because the
@@ -168,6 +189,7 @@ from mikewall.core.ticket import AcceptanceCriterion
 #: Check types this executor can run. Anything else is UNVERIFIABLE.
 CHECK_TYPES = frozenset(
     {
+        "exact_answer",
         "file_exists",
         "file_hash",
         "json_schema",
@@ -209,6 +231,7 @@ _AGGREGATES = frozenset({"min", "max", "mean", "sum", "count"})
 #: Allowed ``params`` keys per check type. Anything else makes the
 #: check UNVERIFIABLE (fail closed) instead of being ignored.
 _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "exact_answer": frozenset({"expected", "tolerance"}),
     "file_exists": frozenset({"path", "kind"}),
     "file_hash": frozenset({"path", "sha256"}),
     "json_schema": frozenset({"path", "schema"}),
@@ -228,8 +251,11 @@ class CheckStatus(StrEnum):
     ``QUARANTINED`` is the flaky-isolation state: the check proved
     unstable (inconsistent reruns, or an upheld flaky appeal), so
     the criterion is excluded from the verdict — neither pass nor
-    fail. It is not a fourth way to pass; a ticket whose criteria
-    are all quarantined has no evidence and must not be released.
+    fail. It is not a fourth way to pass: a quarantined critical
+    criterion blocks release, an explicitly non-critical one can
+    only close as ``CONDITIONAL_PASS``, and a ticket whose
+    criteria are all quarantined has no evidence and must not be
+    released at all.
     """
 
     PASS = "pass"
@@ -372,6 +398,78 @@ def _compare(op: str, actual: float, expected: Any, tolerance: Any) -> bool:
 # Individual checks. Each returns a CheckResult; _ParamError and OSError
 # are converted to UNVERIFIABLE by run_check.
 # ---------------------------------------------------------------------------
+
+
+_EXACT_LABEL_RE = re.compile(
+    r"^(?:最终答案|答案|final answer|answer)\s*[:：]\s*", re.IGNORECASE
+)
+# ASCII digits only: full-width/unicode digits are not the exact
+# answer as written, and float() would otherwise accept them.
+_NUMERIC_LITERAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _check_exact_answer(
+    params: dict[str, Any], root: Path, output: str = ""
+) -> CheckResult:
+    """Whole-output exact answer; negation/substrings cannot pass.
+
+    Normalization is deliberately minimal and stated: strip
+    surrounding whitespace, one optional answer label, and one
+    trailing sentence period. Everything else must match exactly
+    (string expected) or be a single numeric literal within
+    tolerance (numeric expected). An output that is not in that
+    shape is an honest ``FAIL`` — the check ran — while a
+    malformed expectation is ``UNVERIFIABLE`` via ``_ParamError``.
+    """
+    expected = _require(params, "expected")
+    tolerance = params.get("tolerance", 0)
+    if not isinstance(output, str):
+        return _unverifiable("worker output is not text; cannot check exact_answer")
+    text = output.strip()
+    text = _EXACT_LABEL_RE.sub("", text, count=1).strip()
+    if text.endswith(("。", ".")) and not _NUMERIC_LITERAL_RE.fullmatch(text):
+        # One trailing sentence period is punctuation, not part of
+        # the answer ("411。" / "done."). A bare numeric literal
+        # ending in "." ("411.") is left to the numeric parser.
+        # Only one: "411.." must not strip down to the literal
+        # "411." and pass.
+        stripped = text[:-1].strip()
+        text = stripped if not stripped.endswith(("。", ".")) else text
+    shown = text if len(text) <= 120 else text[:117] + "..."
+    if _is_number(expected):
+        if not _is_finite_number(expected):
+            raise _ParamError(f"expected must be a finite number, got {expected!r}")
+        if not _is_finite_number(tolerance) or tolerance < 0:
+            raise _ParamError("tolerance must be a non-negative finite number")
+        if not _NUMERIC_LITERAL_RE.fullmatch(text):
+            return _fail(
+                f"output {shown!r} is not a single exact numeric answer; "
+                f"expected {expected!r}"
+            )
+        actual = float(text)
+        if not math.isfinite(actual):
+            return _fail(f"output {shown!r} is not a finite number")
+        try:
+            matched = abs(actual - float(expected)) <= float(tolerance)
+        except OverflowError:
+            matched = False
+        if matched:
+            return _pass(f"exact answer {actual:g} equals expected {expected!r}")
+        return _fail(f"exact answer {actual:g} does not equal expected {expected!r}")
+    if isinstance(expected, str):
+        if not expected.strip():
+            raise _ParamError("expected string must not be empty")
+        if "tolerance" in params:
+            raise _ParamError("tolerance only applies to a numeric expected value")
+        expected_text = expected.strip()
+        if expected_text.endswith(("。", ".")):
+            expected_text = expected_text[:-1].strip()
+        if text == expected_text:
+            return _pass(f"exact answer matches {expected!r}")
+        return _fail(f"output {shown!r} is not exactly {expected!r}")
+    raise _ParamError(
+        f"expected must be a finite number or a non-empty string, got {expected!r}"
+    )
 
 
 def _check_file_exists(params: dict[str, Any], root: Path) -> CheckResult:
@@ -908,6 +1006,7 @@ def _check_pytest_run(params: dict[str, Any], root: Path) -> CheckResult:
 
 
 _DISPATCH = {
+    "exact_answer": _check_exact_answer,
     "file_exists": _check_file_exists,
     "file_hash": _check_file_hash,
     "json_schema": _check_json_schema,
@@ -916,6 +1015,222 @@ _DISPATCH = {
     "command_exit": _check_command_exit,
     "pytest_run": _check_pytest_run,
 }
+
+
+def _spec_path_problem(params: dict[str, Any]) -> str | None:
+    raw = params.get("path")
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return "param 'path' must be a non-empty string without NUL bytes"
+    parts = Path(raw).parts
+    if not Path(raw).is_absolute() and ".." in parts:
+        # A relative path climbing out escapes every workspace
+        # root; that is a malformed spec, known before dispatch.
+        # (Absolute paths and symlink escapes depend on the root
+        # and are still refused at verify time.)
+        return f"path {raw!r} escapes the workspace root"
+    return None
+
+
+def validate_criterion_spec(criterion: AcceptanceCriterion) -> str | None:
+    """Pre-dispatch validation of a criterion's machine-check spec.
+
+    Returns a problem description, or ``None`` when the spec is
+    well-formed. This checks everything knowable before any work
+    runs — known check type, allowed/required params, param
+    types and ranges, vacuous specs, JSON-serializable params —
+    so an illegal structured spec is refused at dispatch instead
+    of burning a worker run and surfacing as ``UNVERIFIABLE``
+    afterwards. It does *not* check workspace state: a missing
+    file, a wrong hash, or a failing command are verdicts, not
+    spec errors, and remain for verification. A criterion with
+    no machine check is well-formed here (an LLM/human verifier
+    may judge it; the rule-based verifier fails closed on it).
+    Standalone verification keeps its fail-closed behaviour for
+    specs that bypass dispatch validation.
+    """
+    try:
+        return _validate_criterion_spec(criterion)
+    except Exception as exc:  # malformed beyond the checks below
+        return f"malformed criterion spec: {type(exc).__name__}: {exc}"
+
+
+def _validate_criterion_spec(criterion: AcceptanceCriterion) -> str | None:
+    if not isinstance(getattr(criterion, "description", None), str) or (
+        not criterion.description.strip()
+    ):
+        return "criterion description must be a non-empty string"
+    if not isinstance(getattr(criterion, "critical", None), bool):
+        return "criterion critical must be a bool"
+    contains = getattr(criterion, "contains", None)
+    check_type = getattr(criterion, "check_type", None)
+    if contains is not None and check_type is not None:
+        return "criterion must use either 'contains' or 'check_type', not both"
+    if check_type is None:
+        if contains is not None and (not isinstance(contains, str) or contains == ""):
+            return "contains must be a non-empty string"
+        return None
+    if not isinstance(check_type, str) or check_type not in CHECK_TYPES:
+        return f"unknown check type {check_type!r}; supported: {sorted(CHECK_TYPES)}"
+    raw_params = getattr(criterion, "params", None)
+    if raw_params is not None and not isinstance(raw_params, dict):
+        # AcceptanceCriterion deep-copies params to a dict; a
+        # mutated non-dict mapping is a malformed spec.
+        try:
+            raw_params = dict(raw_params)  # type: ignore[arg-type]
+        except Exception:
+            return "criterion params must be a mapping"
+    params: dict[str, Any] = dict(raw_params or {})
+    try:
+        _reject_unknown_keys(params, _ALLOWED_PARAMS[check_type], check_type)
+    except _ParamError as exc:
+        return str(exc)
+    try:
+        json.dumps(params, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        return f"criterion params must be JSON-serializable finite data: {exc}"
+
+    if check_type == "exact_answer":
+        if "expected" not in params:
+            return "missing required param 'expected'"
+        expected = params["expected"]
+        if _is_number(expected):
+            if not _is_finite_number(expected):
+                return f"expected must be a finite number, got {expected!r}"
+            tolerance = params.get("tolerance", 0)
+            if not _is_finite_number(tolerance) or tolerance < 0:
+                return "tolerance must be a non-negative finite number"
+        elif isinstance(expected, str):
+            if not expected.strip():
+                return "expected string must not be empty"
+            if "tolerance" in params:
+                return "tolerance only applies to a numeric expected value"
+        else:
+            return (
+                "expected must be a finite number or a non-empty string, "
+                f"got {expected!r}"
+            )
+        return None
+
+    if check_type in ("file_exists", "file_hash", "json_schema", "csv_assert", "pytest_run"):
+        problem = _spec_path_problem(params)
+        if problem:
+            return problem
+    if check_type == "file_exists":
+        if params.get("kind", "any") not in ("file", "dir", "any"):
+            return f"kind must be 'file', 'dir' or 'any', got {params.get('kind')!r}"
+        if Path(str(params["path"])).parts in ((), (".",)):
+            return "file_exists on the workspace root itself is vacuous"
+    elif check_type == "file_hash":
+        expected = params.get("sha256")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+            return "param 'sha256' must be a 64-character hex digest"
+    elif check_type == "json_schema":
+        if "schema" not in params:
+            return "missing required param 'schema'"
+        problem = _validate_schema(params["schema"], "$schema")
+        if problem is not None:
+            return f"unsupported or invalid schema: {problem}"
+    elif check_type == "numeric_assert":
+        if "op" not in params or "expected" not in params:
+            return "numeric_assert needs 'op' and 'expected'"
+        if "value" in params and "path" in params:
+            return "give either 'value' or 'path', not both"
+        if "value" not in params and "path" not in params:
+            return "numeric_assert needs 'value' or 'path'"
+        if "path" in params:
+            problem = _spec_path_problem(params)
+            if problem:
+                return problem
+            pointer = params.get("pointer", "")
+            if not isinstance(pointer, str) or len(pointer) > 1000:
+                return "param 'pointer' must be a dotted string of at most 1000 chars"
+        elif not _is_finite_number(params["value"]):
+            return f"value must be a finite number, got {params['value']!r}"
+        try:
+            _compare(params["op"], 0.0, params["expected"], params.get("tolerance", 0))
+        except _ParamError as exc:
+            return str(exc)
+    elif check_type == "csv_assert":
+        min_rows = params.get("min_rows")
+        if not (
+            "columns" in params
+            or params.get("required_columns")
+            or (isinstance(min_rows, int) and not isinstance(min_rows, bool) and min_rows > 0)
+            or "max_rows" in params
+            or params.get("aggregates")
+        ):
+            return (
+                "csv_assert needs at least one effective assertion param "
+                "(columns, required_columns, min_rows > 0, max_rows, aggregates)"
+            )
+        for key in ("columns", "required_columns"):
+            value = params.get(key)
+            if value is not None and (
+                not isinstance(value, list)
+                or not value
+                or not all(isinstance(c, str) and c for c in value)
+            ):
+                return f"param {key!r} must be a non-empty list of strings"
+        for key in ("min_rows", "max_rows"):
+            value = params.get(key)
+            if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+            ):
+                return f"param {key!r} must be a non-negative integer"
+        aggregates = params.get("aggregates", [])
+        if not isinstance(aggregates, list):
+            return "param 'aggregates' must be a list"
+        for spec in aggregates:
+            if not isinstance(spec, dict):
+                return "each aggregate must be an object"
+            try:
+                _reject_unknown_keys(spec, _AGGREGATE_KEYS, "csv_assert aggregate")
+                column = _require(spec, "column")
+                agg = _require(spec, "agg")
+                op = _require(spec, "op")
+                expected = _require(spec, "expected")
+            except _ParamError as exc:
+                return str(exc)
+            if not isinstance(column, str) or not column:
+                return "aggregate column must be a non-empty string"
+            if not isinstance(agg, str) or agg not in _AGGREGATES:
+                return f"unknown aggregate {agg!r}"
+            try:
+                _compare(op, 0.0, expected, spec.get("tolerance", 0))
+            except _ParamError as exc:
+                return str(exc)
+    elif check_type == "command_exit":
+        command = params.get("command")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(
+                isinstance(part, str) and part and "\x00" not in part for part in command
+            )
+        ):
+            return (
+                "param 'command' must be a non-empty argv list of strings "
+                "without NUL bytes"
+            )
+        expected_exit = params.get("expected_exit", 0)
+        if not isinstance(expected_exit, int) or isinstance(expected_exit, bool):
+            return "param 'expected_exit' must be an integer"
+        fixed_exit = {"true": 0, "false": 1}.get(Path(command[0]).name)
+        if fixed_exit is not None and expected_exit == fixed_exit:
+            return (
+                f"command {command!r} is a no-op that always exits "
+                f"{fixed_exit}; as an acceptance check it is vacuous"
+            )
+        try:
+            _timeout_param(params, default=60)
+        except _ParamError as exc:
+            return str(exc)
+    elif check_type == "pytest_run":
+        try:
+            _timeout_param(params, default=120)
+        except _ParamError as exc:
+            return str(exc)
+    return None
 
 
 def run_check(
@@ -982,7 +1297,12 @@ def _run_check(
         )
     params = dict(criterion.params or {})
     _reject_unknown_keys(params, _ALLOWED_PARAMS[criterion.check_type], criterion.check_type)
-    result = handler(params, workspace_root)
+    if criterion.check_type == "exact_answer":
+        # The one structured check judged on the output text
+        # itself rather than on workspace files.
+        result = _check_exact_answer(params, workspace_root, output)
+    else:
+        result = handler(params, workspace_root)
     if (
         flaky_rerun
         and criterion.check_type in _COMMAND_CHECK_TYPES

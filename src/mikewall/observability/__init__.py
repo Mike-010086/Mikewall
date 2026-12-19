@@ -1,8 +1,6 @@
-"""Observability (M3).
+"""Observability dashboard — placeholder, not implemented.
 
-Planned design: structured trace events for every ticket transition,
-tool call, and model completion, plus per-ticket token/cost
-accounting. M1 already records the raw material (ticket history,
-worker step trace, token usage); this package turns it into
-queryable logs and a dashboard feed.
+Ticket history, worker step traces, token usage, and (when an
+``EventLog`` is passed in) a hash-chained event log are recorded in
+``mikewall.core``; a queryable dashboard feed is not yet built.
 """

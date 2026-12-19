@@ -43,7 +43,7 @@ class DemoLLM:
         tool_results = [m for m in messages if m.role == "tool"]
         if tool_results:
             answer = tool_results[-1].content
-            return LLMResponse(content=f"计算结果是 {answer}。")
+            return LLMResponse(content=f"{answer}")
         prompt = messages[-1].content
         match = re.search(r"[\d\s\.\+\-\*/\(\)%]{3,}", prompt)
         expression = match.group(0).strip() if match else "0"
@@ -59,11 +59,15 @@ def main() -> int:
         worker=Worker(llm=DemoLLM(), tools=ToolRegistry([CalculatorTool()]))
     )
     outcome = coordinator.run_goal(
-        goal="计算 17 * 24 + 3，并给出最终数值。",
+        goal="计算 17 * 24 + 3，只给出最终数值（不要解释）。",
         acceptance_criteria=[
+            # exact_answer, not contains: a substring check would
+            # pass "不是411而是412" and "4110"; the whole final
+            # output must be exactly the numeric answer.
             AcceptanceCriterion(
-                description="最终答复包含正确结果 411",
-                contains="411",
+                description="最终答复恰好是正确结果 411",
+                check_type="exact_answer",
+                params={"expected": 411},
             )
         ],
         title="算术工单示例",

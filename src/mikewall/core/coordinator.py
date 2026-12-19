@@ -46,7 +46,19 @@ Rework is capped (``max_rework_rounds``, default 2 — the first
 run plus at most two rework rounds, matching the baselines'
 1+2 attempts): a dispatch beyond the cap does not run the
 worker, does not deliver, records the reason in the log and on
-the outcome, and closes the ticket ``CANCELLED``. The worker's
+the outcome, and closes the ticket ``CANCELLED``.
+``run_ticket`` is the single-round primitive (the eval harness
+drives its own rework loop over it); ``run_goal`` — and
+``supervise`` on top of it — rework automatically by default:
+while the ticket is ``REJECTED`` and rounds remain, the previous
+report's worker-facing feedback (public per-item evidence plus
+the hidden not-passed count, never hidden detail) is rendered
+into the retry prompt and the ticket is redispatched, the same
+feedback shape the harness path uses. ``auto_rework=False``
+restores single-round ``run_goal``. A conditional pass
+(non-critical criteria quarantined, everything else passing)
+closes as ``CONDITIONAL_PASS``, not ``DONE``; a quarantined
+critical criterion rejects for rework like any failure. The worker's
 ``succeeded`` self-report never gates verification: checks run
 and are charged even on a declared failure or a missing result,
 exactly as the guardrail baseline ignores the agent's delivery
@@ -156,8 +168,9 @@ from mikewall.core.appeal import (
     unseal_audit,
 )
 from mikewall.core.budget import Budget, BudgetLedger, BudgetStatus, BudgetUsage
-from mikewall.core.checks import CheckStatus
+from mikewall.core.checks import CheckStatus, validate_criterion_spec
 from mikewall.core.events import EventLog, EventType, checklist_hash
+from mikewall.core.snapshot import WorkspaceDiff, diff_snapshots, snapshot_workspace
 from mikewall.core.ticket import AcceptanceCriterion, Ticket, TicketResult, TicketStatus
 from mikewall.core.verifier import (
     CriterionVerdict,
@@ -198,10 +211,24 @@ class TicketOutcome:
     report: VerificationReport
     metering_estimated: bool = False
     failure_reason: str | None = None
+    # Pre-existing vs. produced-this-run workspace diff, when the
+    # coordinator was given a workspace_root to snapshot. None
+    # means not snapshotted: the report must not claim which
+    # files this run produced.
+    workspace_diff: WorkspaceDiff | None = None
 
     @property
     def passed(self) -> bool:
+        """Releasable: full pass or conditional pass (see report)."""
         return self.report.passed
+
+    @property
+    def full_pass(self) -> bool:
+        return self.report.full_pass
+
+    @property
+    def conditional_pass(self) -> bool:
+        return self.report.conditional_pass
 
 
 @runtime_checkable
@@ -355,8 +382,16 @@ class SimpleCoordinator:
         *,
         appeal_rerun_count: int = 3,
         max_rework_rounds: int = 2,
+        workspace_root: str | Path | None = None,
     ) -> None:
         self.worker = worker
+        # When set, the workspace is snapshotted before the first
+        # dispatch and diffed after each worker round, separating
+        # pre-existing files from what this run created/modified/
+        # deleted (see mikewall.core.snapshot for the boundary).
+        self.workspace_root = Path(workspace_root) if workspace_root else None
+        self._workspace_before: dict[str, object] = {}
+        self._workspace_diffs: dict[str, WorkspaceDiff] = {}
         self.verifier = verifier or RuleBasedVerifier()
         self.event_log = event_log
         if adjudicator is not None and adjudicator is self.verifier:
@@ -419,6 +454,17 @@ class SimpleCoordinator:
         # append lock for chain integrity.
         self._ticket_locks: dict[str, threading.RLock] = {}
         self._ticket_locks_guard = threading.Lock()
+
+    def _capture_workspace_diff(self, ticket: Ticket) -> WorkspaceDiff | None:
+        """Diff the workspace now against the pre-dispatch snapshot."""
+        if self.workspace_root is None:
+            return None
+        before = self._workspace_before.get(ticket.id)
+        if before is None:
+            return None
+        diff = diff_snapshots(before, snapshot_workspace(self.workspace_root))  # type: ignore[arg-type]
+        self._workspace_diffs[ticket.id] = diff
+        return diff
 
     def _ticket_lock(self, ticket_id: str) -> threading.RLock:
         with self._ticket_locks_guard:
@@ -737,6 +783,36 @@ class SimpleCoordinator:
             raise AppealError(
                 f"dispute {dispute.id} is {dispute.status.value}, not open; "
                 "only an open dispute can be filed"
+            )
+
+    @staticmethod
+    def _validate_specs(ticket: Ticket) -> None:
+        """Refuse illegal structured check specs before dispatch.
+
+        A malformed spec (unknown check type, bad params, vacuous
+        check) is knowable before any work runs; dispatching a
+        worker against it would burn budget to reach a foregone
+        ``UNVERIFIABLE``. Public problems are named by criterion
+        id; hidden problems are counted only, so the refusal
+        cannot unseal the hidden checklist.
+        """
+        public_problems: list[str] = []
+        hidden_problems = 0
+        for criterion in ticket.acceptance_criteria:
+            problem = validate_criterion_spec(criterion)
+            if problem is None:
+                continue
+            if criterion.is_hidden:
+                hidden_problems += 1
+            else:
+                public_problems.append(f"{criterion.id}: {problem}")
+        if public_problems or hidden_problems:
+            parts = public_problems
+            if hidden_problems:
+                parts = [*parts, f"{hidden_problems} hidden criterion spec(s) invalid"]
+            raise ValueError(
+                "invalid acceptance check spec(s), refusing to dispatch: "
+                + "; ".join(parts)
             )
 
     @staticmethod
@@ -1161,6 +1237,9 @@ class SimpleCoordinator:
             constraints=constraints or [],
             budget=budget,
         )
+        # Illegal structured specs are refused here, before the
+        # checklist is frozen or anything is dispatched.
+        self._validate_specs(ticket)
         # Freeze even without an event log: run_ticket enforces it.
         ticket.frozen_checklist_hash = checklist_hash(ticket)
         self._record_creation(ticket)
@@ -1182,6 +1261,7 @@ class SimpleCoordinator:
         """
         self._restore(ticket, ticket.id)
         self._validate_unique_ids(ticket)
+        self._validate_specs(ticket)
         if self.event_log is not None and not self.event_log.events(ticket.id):
             # Ticket built outside plan(): still freeze its checklist
             # into the log before any work starts.
@@ -1262,6 +1342,12 @@ class SimpleCoordinator:
         if ledger is not None:
             ticket.budget = remaining
         history_before = len(ticket.history)
+        # Snapshot before the first dispatch only: rework rounds
+        # diff cumulatively against the pre-run workspace, so the
+        # final diff separates everything this ticket produced
+        # from what pre-existed it.
+        if self.workspace_root is not None and ticket.id not in self._workspace_before:
+            self._workspace_before[ticket.id] = snapshot_workspace(self.workspace_root)
         started = time.monotonic()
         try:
             run = self.worker.run(ticket)
@@ -1273,6 +1359,8 @@ class SimpleCoordinator:
             # best-effort — if the log itself is broken, the
             # original interrupt still wins.
             ticket.budget = declared_budget
+            with contextlib.suppress(Exception):
+                self._capture_workspace_diff(ticket)
             try:
                 # Crash floor: the invocation happened, so charge
                 # the one-step minimum plus measured elapsed and
@@ -1317,6 +1405,10 @@ class SimpleCoordinator:
                 # closed); do not mask the interrupt with it.
             raise
         measured_elapsed = time.monotonic() - started
+        # Diff before verification: check executions' own side
+        # effects (caches, command output) are not the worker's
+        # product and must not be attributed to it.
+        workspace_diff = self._capture_workspace_diff(ticket)
         ticket.budget = declared_budget
         for change in ticket.history[history_before:]:
             self._emit(
@@ -1345,6 +1437,12 @@ class SimpleCoordinator:
             getattr(run.usage, "completion_tokens", None), minimum=0
         )
         estimated = estimated or prompt_estimated or completion_estimated
+        # Unknown usage (provider reported none/partial): the
+        # token counts are a lower bound, flagged estimated so
+        # budget/report totals never read as a measured bill.
+        usage_known = getattr(run.usage, "known", None) is True
+        estimated = estimated or not usage_known
+        estimated = estimated or bool(getattr(run, "metering_estimated", False))
         worker_tokens = prompt_tokens + completion_tokens
         worker_elapsed = measured_elapsed
         if run.budget_status is not None:
@@ -1381,6 +1479,14 @@ class SimpleCoordinator:
             "tokens": worker_tokens,
             "elapsed_seconds": round(worker_elapsed, 3),
             "metering_estimated": self._is_metering_estimated(ticket),
+            # False = part of the token consumption was never
+            # reported; totals are a lower bound (unknown cost).
+            "usage_known": usage_known
+            and not prompt_estimated
+            and not completion_estimated,
+            "cost_unknown": bool(
+                not usage_known or prompt_estimated or completion_estimated
+            ),
         }
         over_reason = None
         if status is not None and not status.ok:
@@ -1404,7 +1510,14 @@ class SimpleCoordinator:
                 report=VerificationReport(verdicts=[]),
                 metering_estimated=self._is_metering_estimated(ticket),
                 failure_reason=f"budget exceeded: {reason}",
+                workspace_diff=workspace_diff,
             )
+        # Delivery summary for report regeneration after restart:
+        # hash + size of the submitted output, never the output
+        # itself (the log is an audit record, not a deliverable
+        # store; the hash lets an operator match a retained
+        # deliverable against what was actually judged).
+        output_text = run.result.output if isinstance(run.result.output, str) else ""
         self._emit(
             ticket,
             EventType.WORKER_SUBMITTED,
@@ -1412,6 +1525,19 @@ class SimpleCoordinator:
                 "succeeded": run.result.succeeded,
                 "usage": usage,
                 "metering_estimated": usage["metering_estimated"],
+                "delivery": {
+                    "output_sha256": hashlib.sha256(
+                        output_text.encode("utf-8")
+                    ).hexdigest(),
+                    "output_chars": len(output_text),
+                    "steps": worker_steps,
+                    "tool_calls": [str(name) for name in (run.result.tool_calls or [])],
+                },
+                # Pre-existing vs. produced-this-run, for report
+                # regeneration after restart (counts + capped lists).
+                "workspace_diff": (
+                    workspace_diff.to_dict() if workspace_diff is not None else None
+                ),
                 **self._budget_payload(ticket),
             },
         )
@@ -1434,11 +1560,20 @@ class SimpleCoordinator:
                 TicketStatus.BUDGET_EXCEEDED,
                 note=report.budget_exceeded_reason,
             )
+        elif report.conditional_pass:
+            self._transition(
+                ticket,
+                TicketStatus.CONDITIONAL_PASS,
+                note=(
+                    "conditional pass: decidable criteria passed, "
+                    "non-critical criteria quarantined unverified"
+                ),
+            )
         elif report.passed:
             self._transition(
                 ticket,
                 TicketStatus.DONE,
-                note="all decidable acceptance criteria passed",
+                note="all acceptance criteria passed",
             )
         else:
             self._transition(ticket, TicketStatus.REJECTED, note="verification failed")
@@ -1447,6 +1582,7 @@ class SimpleCoordinator:
             run=run,
             report=report,
             metering_estimated=self._is_metering_estimated(ticket),
+            workspace_diff=workspace_diff,
         )
 
     @staticmethod
@@ -1490,6 +1626,12 @@ class SimpleCoordinator:
                     "verdict has invalid reruns "
                     f"{verdict.reruns!r}"
                 )
+            if not isinstance(verdict.evidence, str) or not isinstance(
+                verdict.salt, str
+            ):
+                raise VerificationContractError(
+                    "verdict evidence and salt must be strings"
+                )
         verdict_ids = [verdict.check_id for verdict in verdicts]
         checklist_ids = [criterion.id for criterion in ticket.acceptance_criteria]
         if sorted(verdict_ids) != sorted(checklist_ids):
@@ -1502,6 +1644,25 @@ class SimpleCoordinator:
                 f"{len(checklist_ids)} checklist item(s)"
             )
             # At least the verdicts presented cost executions.
+            error.check_executions = len(verdicts)  # type: ignore[attr-defined]
+            raise error
+        # Same id is not enough: the verdict must be on the same
+        # rule (description/check/params/visibility/criticality)
+        # as the frozen checklist item. A verifier judging a
+        # swapped, easier rule under the right id is refused —
+        # counts only, as above.
+        by_id = {criterion.id: criterion for criterion in ticket.acceptance_criteria}
+        mismatched = sum(
+            1
+            for verdict in verdicts
+            if not by_id[verdict.check_id].same_rule(verdict.criterion)
+        )
+        if mismatched:
+            error = VerificationContractError(
+                "verifier verdicts do not correspond to the checklist rules: "
+                f"{mismatched} verdict(s) carry a different rule than the "
+                "frozen checklist item with the same id"
+            )
             error.check_executions = len(verdicts)  # type: ignore[attr-defined]
             raise error
         rerun_count = report.rerun_count
@@ -1687,9 +1848,25 @@ class SimpleCoordinator:
             EventType.VERDICT_RECORDED,
             {
                 "passed": report.passed,
+                "outcome": report.outcome,
+                "conditional_pass": report.conditional_pass,
                 "version": ticket.version,
+                "checklist_hash": ticket.frozen_checklist_hash,
+                # Public per-item record incl. evidence (capped;
+                # the evidence hash covers the full text) so the
+                # acceptance report can be regenerated from the
+                # persisted log after a restart. Hidden criteria
+                # contribute counts only, as before.
                 "public": [
-                    {"check_id": verdict.check_id, "status": verdict.status.value}
+                    {
+                        "check_id": verdict.check_id,
+                        "status": verdict.status.value,
+                        "critical": bool(verdict.criterion.critical),
+                        "evidence": verdict.evidence[:2000],
+                        "evidence_truncated": len(verdict.evidence) > 2000,
+                        "evidence_hash": verdict.evidence_hash,
+                        "reruns": verdict.reruns,
+                    }
                     for verdict in report.verdicts
                     if not verdict.criterion.is_hidden
                 ],
@@ -1704,6 +1881,11 @@ class SimpleCoordinator:
                 ),
                 "quarantined_hidden_count": sum(
                     1 for v in report.quarantined if v.criterion.is_hidden
+                ),
+                "quarantined_hidden_critical_count": sum(
+                    1
+                    for v in report.quarantined
+                    if v.criterion.is_hidden and v.criterion.critical
                 ),
                 # Public execution counts only: a total
                 # check_executions/rerun_count next to the freeze
@@ -1736,11 +1918,46 @@ class SimpleCoordinator:
         self,
         goal: str,
         acceptance_criteria: list[AcceptanceCriterion],
+        *,
+        auto_rework: bool = True,
         **plan_kwargs: object,
     ) -> TicketOutcome:
-        """Convenience: plan one ticket from a goal and run it."""
+        """Plan one ticket from a goal and run it, reworking on failure.
+
+        With ``auto_rework`` (default), a ``REJECTED`` ticket is
+        redispatched up to ``max_rework_rounds`` times. Each retry
+        prompt carries the previous verification's worker-facing
+        feedback — public per-item evidence plus the hidden
+        not-passed count, the same feedback shape the eval
+        harness composes — so the retry differs from the first
+        attempt and the worker knows what to fix, without hidden
+        detail leaking. The loop stops on ``DONE``,
+        ``CONDITIONAL_PASS``, ``BUDGET_EXCEEDED``, or
+        ``CANCELLED``; exhausting the rounds returns the last
+        ``REJECTED`` outcome. A worker/verifier crash propagates
+        (the ticket is recovered first, as in ``run_ticket``).
+        ``auto_rework=False`` is the single-round behaviour;
+        ``run_ticket`` remains the single-round primitive either
+        way. Budget accounting is cumulative across rounds.
+        """
+        if not isinstance(auto_rework, bool):
+            raise ValueError("auto_rework must be a bool")
         ticket = self.plan(goal, acceptance_criteria, **plan_kwargs)  # type: ignore[arg-type]
-        return self.run_ticket(ticket)
+        outcome = self.run_ticket(ticket)
+        rework_rounds = 0
+        while (
+            auto_rework
+            and ticket.status is TicketStatus.REJECTED
+            and rework_rounds < self.max_rework_rounds
+        ):
+            ticket.rework_feedback = (
+                "Verification failed; fix the deliverables and resubmit.\n"
+                + outcome.report.worker_feedback()
+            )
+            self._transition(ticket, TicketStatus.READY, note="rework after rejection")
+            outcome = self.run_ticket(ticket)
+            rework_rounds += 1
+        return outcome
 
     # -- appeal channel ------------------------------------------------
 
@@ -2590,6 +2807,17 @@ class SimpleCoordinator:
                     f"revised criterion is tautological ({tautology}); refusing "
                     "a revision that deletes the check by replacing it"
                 )
+            spec_error = validate_criterion_spec(revised)
+            if spec_error is not None:
+                detail = (
+                    "hidden criterion spec invalid"
+                    if criterion.is_hidden
+                    else spec_error
+                )
+                raise AppealError(
+                    f"revised criterion spec is invalid ({detail}); "
+                    "refusing to apply an unexecutable revision"
+                )
         return criterion
 
     def _apply_decision(
@@ -2783,6 +3011,7 @@ class SimpleCoordinator:
                 description=criterion.description,
                 visibility=criterion.visibility,
                 id=criterion.id,
+                critical=criterion.critical,
             )
         elif remedy is RequestedRemedy.RERUN_AND_QUARANTINE:
             pass  # checklist unchanged; isolation recorded separately
@@ -2818,6 +3047,12 @@ class SimpleCoordinator:
                 ticket,
                 TicketStatus.BUDGET_EXCEEDED,
                 note=report.budget_exceeded_reason,
+            )
+        elif report.conditional_pass:
+            self._transition(
+                ticket,
+                TicketStatus.CONDITIONAL_PASS,
+                note=f"{note}; conditional pass, non-critical criteria quarantined",
             )
         elif report.passed:
             self._transition(ticket, TicketStatus.DONE, note=note)

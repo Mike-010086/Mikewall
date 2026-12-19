@@ -123,6 +123,8 @@ def test_structured_report_covers_criteria_budget_events_appeals() -> None:
         "failed": 1,
         "unverified": 0,
         "quarantined": 0,
+        "quarantined_critical": 0,
+        "quarantined_noncritical": 0,
         "not_run": 0,
         "not_passed": 1,
     }

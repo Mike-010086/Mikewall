@@ -133,7 +133,9 @@ def test_hidden_quarantine_blocks_release_until_reproved(tmp_path: Path) -> None
         visibility=Visibility.HIDDEN,
         id="hid",
     )
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[public, hidden])
+    outcome = coordinator.run_goal(
+        goal="g", acceptance_criteria=[public, hidden], auto_rework=False
+    )
     # Fail-then-pass manufactured quarantine: not DONE, and the
     # worker feedback shows only a hidden count, no description.
     assert outcome.ticket.status is TicketStatus.REJECTED

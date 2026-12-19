@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mikewall"
 version = "0.1.0"
-description = "A lightweight multi-agent task execution framework built around closed-loop tickets, independent verification, and human approval gates."
+description = "A lightweight ticket-layer framework for agent tasks with executable, traceable acceptance checks, closed-loop tickets, independent verification, and human approval gates."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

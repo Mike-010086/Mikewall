@@ -606,7 +606,8 @@ def test_bootstrap_missing_pair_returns_none_with_reason():
     result = paired_bootstrap(records, "A", "B", iterations=100, seed=1)
     assert result["wrong_delivery"]["point_estimate"] is None
     assert result["wrong_delivery"]["ci95"] is None
-    assert "at least 2 paired tasks" in result["wrong_delivery"]["reason"]
+    assert "exactly matched" in result["wrong_delivery"]["reason"]
+    assert result["pairing_status"] == "refused"
 
 
 def test_bootstrap_excludes_unpaired_tasks():
@@ -1259,9 +1260,11 @@ def test_protocol_block_in_records(tmp_path):
     )
     for record in _records(results):
         assert record["protocol"] == {
+            "version": "2.0",
             "model": "synthetic-model", "temperature": 0.2,
             "toolset": "fs-only", "seed": 99,
         }
+        assert record["protocol_version"] == "2.0"
         assert record["harness_run_failure"] is False
         assert record["quarantined_count_semantics"] == "final_round_only"
 
@@ -1299,7 +1302,7 @@ def test_cli_summarize_auto_human_time_and_smoke_label(tmp_path, capsys):
     ]
     summary = summarize_records(records, public_share=0.5,
                                 bootstrap_iterations=100)
-    assert any("paired task subset" in c for c in summary["caveats"])
+    assert any("DEGRADED/REFUSED pairing" in c for c in summary["caveats"])
 
 
 def test_summarize_all_harness_failures_does_not_fabricate():

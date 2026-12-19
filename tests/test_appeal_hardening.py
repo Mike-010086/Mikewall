@@ -97,9 +97,37 @@ def rejected(
     criteria: list[AcceptanceCriterion],
     **plan: object,
 ) -> Ticket:
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=criteria, **plan)  # type: ignore[arg-type]
+    outcome = coordinator.run_goal(
+        goal="g", acceptance_criteria=criteria,
+        auto_rework=False, **plan,  # type: ignore[arg-type]
+    )
     assert outcome.ticket.status is TicketStatus.REJECTED, outcome.report.summary()
     return outcome.ticket
+
+
+def manually_rejected(criteria: list[AcceptanceCriterion]) -> Ticket:
+    """REJECTED ticket with a defective spec, built without dispatch.
+
+    Illegal structured specs are now refused before dispatch, so
+    appeal robustness against them is exercised on a ticket that
+    reached REJECTED by another path (standalone verification).
+    """
+    ticket = Ticket(
+        title="g", background="b", scope="s", goal="g",
+        acceptance_criteria=criteria,
+    )
+    ticket.frozen_checklist_hash = checklist_hash(ticket)
+    for status in (
+        TicketStatus.READY,
+        TicketStatus.DISPATCHED,
+        TicketStatus.RUNNING,
+    ):
+        ticket.transition(status)
+    ticket.result = TicketResult(output="done 411", steps=1)
+    ticket.transition(TicketStatus.SUBMITTED)
+    ticket.transition(TicketStatus.VERIFYING)
+    ticket.transition(TicketStatus.REJECTED)
+    return ticket
 
 
 def py(code: str) -> list[str]:
@@ -256,7 +284,8 @@ def test_h3_budget_accumulates_across_rework(tmp_path: Path) -> None:
     coordinator, _ = make_coordinator(tmp_path, worker=worker)
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
     outcome = coordinator.run_goal(
-        goal="g", acceptance_criteria=[ok], budget=Budget(max_steps=11)
+        goal="g", acceptance_criteria=[ok], budget=Budget(max_steps=11),
+        auto_rework=False,
     )
     ticket = outcome.ticket
     assert ticket.status is TicketStatus.REJECTED  # 5 worker + 1 check = 6
@@ -433,7 +462,7 @@ def test_h5_malformed_params_machine_review_never_crashes(tmp_path: Path) -> Non
         params={"value": 1, "op": "between", "expected": ["x", 1]}, id="num",
     )
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
-    ticket = rejected(coordinator, [num, ok])
+    ticket = manually_rejected([num, ok])
     dispute = coordinator.file_appeal(ticket, dispute_for(ticket, num))
     assert coordinator.resolve_appeal(ticket, dispute) is None
     assert ticket.status is TicketStatus.APPEALED
@@ -516,7 +545,7 @@ def test_m3_quarantine_reproved_on_rework(tmp_path: Path) -> None:
         id="cmd",
     )
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[cmd, ok])
+    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[cmd, ok], auto_rework=False)
     ticket = outcome.ticket
     assert ticket.status is TicketStatus.REJECTED
     assert [v.check_id for v in outcome.report.quarantined] == ["cmd"]
@@ -541,15 +570,18 @@ def test_m3_still_inconsistent_stays_quarantined(tmp_path: Path) -> None:
             "p.write_text(str(n+1));sys.exit(0 if n % 2 else 1)"
         )},
         id="alt",
+        critical=False,
     )
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[alternating, ok])
+    outcome = coordinator.run_goal(
+        goal="g", acceptance_criteria=[alternating, ok], auto_rework=False
+    )
     ticket = outcome.ticket
     assert ticket.status is TicketStatus.REJECTED
     assert [v.check_id for v in outcome.report.quarantined] == ["alt"]
     ticket.transition(TicketStatus.READY)
     outcome2 = coordinator.run_ticket(ticket)
-    assert outcome2.ticket.status is TicketStatus.DONE
+    assert outcome2.ticket.status is TicketStatus.CONDITIONAL_PASS
     assert [v.check_id for v in outcome2.report.quarantined] == ["alt"]
 
 
@@ -577,7 +609,7 @@ def test_m4_machine_proves_defect_remedy_escalates(tmp_path: Path) -> None:
         params={"value": 5, "op": "between", "expected": [10, 1]}, id="num",
     )
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
-    ticket = rejected(coordinator, [contradictory, ok])
+    ticket = manually_rejected([contradictory, ok])
     dispute = coordinator.file_appeal(ticket, dispute_for(ticket, contradictory))
     # Machine proves the defect, but the filer's drop remedy is
     # not auto-applied without an adjudicator.
@@ -627,7 +659,7 @@ def test_m5_hidden_appeal_detail_and_reruns_sealed(tmp_path: Path) -> None:
         params={"value": 3, "op": "between", "expected": [98765, 12345]},
         id="hid", visibility=Visibility.HIDDEN,
     )
-    ticket = rejected(coordinator, [pub, hid])
+    ticket = manually_rejected([pub, hid])
     dispute = coordinator.file_appeal(ticket, dispute_for(ticket, hid))
     coordinator.resolve_appeal(ticket, dispute)
     assert "98765" not in dispute.machine_review_detail

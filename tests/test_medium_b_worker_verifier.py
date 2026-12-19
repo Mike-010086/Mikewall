@@ -303,5 +303,5 @@ def test_b11_negative_and_invalid_usage_clamped_and_flagged() -> None:
         ]
     )
     run = Worker(llm=llm, tools=ToolRegistry([CalculatorTool()])).run(dispatched_ticket())
-    assert run.usage == Usage(0, 0)
+    assert run.usage == Usage(0, 0, known=False)
     assert run.metering_estimated is True

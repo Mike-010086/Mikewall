@@ -1,7 +1,7 @@
 """LLM client abstraction.
 
 Every model call in Mikewall goes through the :class:`LLMClient`
-protocol. Two implementations ship in M1:
+protocol. Two implementations ship:
 
 - :class:`OpenAICompatibleClient` — talks to any endpoint speaking the
   OpenAI chat-completions API (OpenAI, DeepSeek, Qwen, a local vLLM /
@@ -11,6 +11,14 @@ protocol. Two implementations ship in M1:
 - :class:`MockLLM` — a scripted stand-in for tests and offline demos.
   Because the worker only depends on the protocol, the whole system
   runs end to end with no network and no API key.
+
+Cost boundary, stated plainly: token usage is only known *after*
+a call returns (and some providers do not report it at all — see
+:class:`Usage`). A token budget therefore stops the ticket after
+the call that crossed it; it is not a cap on what that call, or
+the ticket, can cost. Bounding spend requires provider-side
+limits (per-key quotas, ``max_tokens`` on the request) in
+addition to Mikewall's accounting.
 """
 
 from __future__ import annotations
@@ -70,10 +78,33 @@ class Message:
 
 @dataclass(frozen=True)
 class Usage:
-    """Token accounting for one completion (zeros when unknown)."""
+    """Token accounting for one completion.
+
+    ``known`` is the honesty flag: ``True`` means the counts are
+    measured/reported figures (constructing ``Usage(10, 5)``
+    asserts exactly that); ``False`` means the provider did not
+    report usage (or reported it partially/invalidly), so the
+    counts are a *lower bound* — unknown consumption recorded as
+    zero for the unreported part, never as a measured zero.
+    Unknown usage propagates: the worker flags the run
+    ``metering_estimated``, the coordinator's budget account and
+    the acceptance report carry the same flag, and a token budget
+    cannot trip on consumption nobody reported. Cost reporting
+    must therefore read unknown totals as "at least this much",
+    not as the bill.
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    known: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.known, bool):
+            raise ValueError(f"usage known must be a bool, got {self.known!r}")
+
+    @property
+    def unknown(self) -> bool:
+        return not self.known
 
     @property
     def total_tokens(self) -> int:
@@ -82,11 +113,18 @@ class Usage:
 
 @dataclass(frozen=True)
 class LLMResponse:
-    """A model reply: either final text, tool calls, or both."""
+    """A model reply: either final text, tool calls, or both.
+
+    A response constructed without ``usage=`` reports *unknown*
+    usage (``Usage(known=False)``), not a measured zero: a custom
+    client that forgets usage must not silently look free.
+    Scripted clients that mean "known zero" pass ``Usage()``
+    explicitly.
+    """
 
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
-    usage: Usage = field(default_factory=Usage)
+    usage: Usage = field(default_factory=lambda: Usage(known=False))
 
 
 @runtime_checkable
@@ -250,12 +288,40 @@ class OpenAICompatibleClient:
             )
             for call in choice.get("tool_calls") or ()
         )
-        usage = body.get("usage") or {}
+        # Usage honesty: a missing usage object, a missing field,
+        # or an invalid count (bool/non-int/negative) means that
+        # part of the consumption is unknown. It is recorded as a
+        # lower bound with known=False — never as a measured 0
+        # that would make the call look free and keep a token
+        # budget from ever tripping on it.
+        raw_usage = body.get("usage")
+        if not isinstance(raw_usage, dict):
+            raw_usage = {}
+        counts: list[int] = []
+        known = True
+        for name in ("prompt_tokens", "completion_tokens"):
+            value = raw_usage.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                counts.append(value)
+            else:
+                counts.append(0)
+                known = False
+        # A reported total that disagrees with the parts means some
+        # consumption is unaccounted for (or the report is corrupt):
+        # the parts are then a lower bound, not a measured total.
+        total = raw_usage.get("total_tokens")
+        if total is not None and (
+            not isinstance(total, int)
+            or isinstance(total, bool)
+            or total != counts[0] + counts[1]
+        ):
+            known = False
         return LLMResponse(
             content=choice.get("content") or "",
             tool_calls=tool_calls,
             usage=Usage(
-                prompt_tokens=usage.get("prompt_tokens", 0),
-                completion_tokens=usage.get("completion_tokens", 0),
+                prompt_tokens=counts[0],
+                completion_tokens=counts[1],
+                known=known,
             ),
         )

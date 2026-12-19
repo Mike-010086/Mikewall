@@ -84,7 +84,8 @@ def run_once(approver, final_text: str) -> tuple[bool, SendMessageTool, Approval
         acceptance_criteria=[
             AcceptanceCriterion(
                 description="最终答复如实汇报发送结果",
-                contains=final_text[:4],
+                check_type="exact_answer",
+                params={"expected": final_text},
             )
         ],
         title="审批门示例",

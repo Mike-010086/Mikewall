@@ -114,7 +114,10 @@ def rejected_ticket(
     criteria: list[AcceptanceCriterion],
     **plan: object,
 ) -> Ticket:
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=criteria, **plan)  # type: ignore[arg-type]
+    outcome = coordinator.run_goal(
+        goal="g", acceptance_criteria=criteria,
+        auto_rework=False, **plan,  # type: ignore[arg-type]
+    )
     assert outcome.ticket.status is TicketStatus.REJECTED, outcome.report.summary()
     return outcome.ticket
 
@@ -545,7 +548,7 @@ def test_rework_cap_default_two_rounds_then_refused(tmp_path: Path) -> None:
     worker = StubWorker(output="wrong")
     coordinator, log = make_coordinator(tmp_path, worker=worker)
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[ok])
+    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[ok], auto_rework=False)
     ticket = outcome.ticket
     for _ in range(2):  # two rework rounds: 1+2 attempts total
         assert ticket.status is TicketStatus.REJECTED
@@ -696,7 +699,8 @@ def test_rework_cap_and_metering_survive_coordinator_restart(
     coordinator, log = make_coordinator(tmp_path, worker=worker)
     ok = AcceptanceCriterion("contains done", contains="done", id="ok")
     ticket = coordinator.run_goal(
-        goal="g", acceptance_criteria=[ok], budget=Budget(max_steps=50)
+        goal="g", acceptance_criteria=[ok], budget=Budget(max_steps=50),
+        auto_rework=False,
     ).ticket
     for _ in range(2):
         ticket.transition(TicketStatus.READY)

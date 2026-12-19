@@ -14,11 +14,16 @@ guessed.** A check is accepted only in an explicit form —
 - a dict spec: ``{"description": ..., "contains": ...}`` or
   ``{"description": ..., "check_type": ..., "params": {...}}``
   (``description`` may be omitted, in which case a mechanical one
-  is derived from the spec itself; ``visibility`` and ``id`` are
-  optional);
-- a string with an explicit prefix: ``contains:<text>``,
+  is derived from the spec itself; ``visibility``, ``id``, and
+  ``critical`` are optional — criteria are critical by default);
+- a string with an explicit prefix: ``exact_answer:<value>``
+  (whole-output exact answer; a numeric value is parsed as a
+  number), ``contains:<text>`` (substring — weak: negation and
+  substrings pass, prefer ``exact_answer`` for a known answer),
   ``file_exists:<path>``, or ``pytest_run:<path>``, optionally
-  preceded by ``hidden:`` (e.g. ``hidden:contains:411``).
+  preceded by ``hidden:`` and/or ``noncritical:`` markers
+  (e.g. ``hidden:exact_answer:411``,
+  ``noncritical:file_exists:notes.txt``).
 
 Anything else — in particular natural language such as "the answer
 should be correct" — raises :class:`CheckSpecError`. Converting
@@ -35,17 +40,22 @@ is deliberately not parsed into ``command_exit`` argv.
 of ``coordinator=``, ``worker=``, or ``llm=`` (with optional
 ``tools=``). When it builds the coordinator itself it attaches an
 in-memory event log unless one is given, so the returned report
-carries the event trajectory.
+carries the event trajectory. Rework is automatic by default
+(``auto_rework=True``, bounded by the coordinator's
+``max_rework_rounds``): a rejected delivery is retried with the
+previous verification's public feedback in the prompt.
 """
 
 from __future__ import annotations
 
+import inspect
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from mikewall.core.budget import Budget
-from mikewall.core.checks import CHECK_TYPES
+from mikewall.core.checks import CHECK_TYPES, validate_criterion_spec
 from mikewall.core.coordinator import SimpleCoordinator, TicketOutcome
 from mikewall.core.events import EventLog
 from mikewall.core.report import AcceptanceReport, acceptance_report
@@ -61,15 +71,26 @@ __all__ = [
     "supervise",
 ]
 
-_STRING_PREFIXES = ("contains", "file_exists", "pytest_run")
-_DICT_KEYS = {"description", "contains", "check_type", "params", "visibility", "id"}
+_STRING_PREFIXES = ("exact_answer", "contains", "file_exists", "pytest_run")
+_DICT_KEYS = {
+    "description",
+    "contains",
+    "check_type",
+    "params",
+    "visibility",
+    "id",
+    "critical",
+}
+_NUMERIC_VALUE_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 _GUIDANCE = (
     "checks must be explicit: an AcceptanceCriterion, a dict spec like "
-    '{"contains": "411"} or {"check_type": "file_exists", '
-    '"params": {"path": "out.txt"}}, or a prefixed string like '
-    '"contains:411", "file_exists:out.txt", "pytest_run:tests/test_x.py" '
-    '(optionally "hidden:contains:411"). Natural-language checks are not '
+    '{"check_type": "exact_answer", "params": {"expected": 411}} or '
+    '{"check_type": "file_exists", "params": {"path": "out.txt"}}, or a '
+    'prefixed string like "exact_answer:411", "contains:411", '
+    '"file_exists:out.txt", "pytest_run:tests/test_x.py" '
+    '(optionally "hidden:exact_answer:411" / "noncritical:contains:x"). '
+    "Natural-language checks are not "
     "converted automatically; rewrite the check in an explicit form or "
     "have a human confirm the conversion first."
 )
@@ -88,7 +109,12 @@ class SuperviseResult:
 
     @property
     def passed(self) -> bool:
+        """Releasable: full pass or conditional pass (see outcome)."""
         return self.outcome.passed
+
+    @property
+    def conditional_pass(self) -> bool:
+        return self.outcome.conditional_pass
 
     @property
     def ticket(self) -> Ticket:
@@ -113,21 +139,55 @@ def _fail(spec: Any, reason: str) -> CheckSpecError:
 def _parse_string(spec: str) -> AcceptanceCriterion:
     text = spec.strip()
     visibility = Visibility.PUBLIC
-    for marker, value in (("hidden:", Visibility.HIDDEN), ("public:", Visibility.PUBLIC)):
-        if text.startswith(marker):
-            visibility = value
-            text = text[len(marker) :]
+    critical = True
+    # Optional markers, in any order, at most one of each kind:
+    # hidden:/public: for visibility, noncritical:/critical: for
+    # quarantine criticality (critical is the default).
+    for _ in range(2):
+        matched = False
+        for marker, value in (
+            ("hidden:", Visibility.HIDDEN),
+            ("public:", Visibility.PUBLIC),
+        ):
+            if text.startswith(marker):
+                visibility = value
+                text = text[len(marker) :]
+                matched = True
+                break
+        if matched:
+            continue
+        for marker, value in (("noncritical:", False), ("critical:", True)):
+            if text.startswith(marker):
+                critical = value
+                text = text[len(marker) :]
+                matched = True
+                break
+        if not matched:
             break
     prefix, separator, rest = text.partition(":")
     if not separator or prefix not in _STRING_PREFIXES:
         raise _fail(spec, "no explicit check prefix")
     if not rest.strip():
         raise _fail(spec, f"{prefix}: needs a non-empty value")
+    if prefix == "exact_answer":
+        value = rest.strip()
+        expected: float | int | str = value
+        if _NUMERIC_VALUE_RE.fullmatch(value):
+            number = float(value)
+            expected = int(number) if number.is_integer() and "." not in value else number
+        return AcceptanceCriterion(
+            description=f"exact answer is {expected!r}",
+            check_type="exact_answer",
+            params={"expected": expected},
+            visibility=visibility,
+            critical=critical,
+        )
     if prefix == "contains":
         return AcceptanceCriterion(
             description=f"output contains {rest!r}",
             contains=rest,
             visibility=visibility,
+            critical=critical,
         )
     if prefix == "file_exists":
         return AcceptanceCriterion(
@@ -135,12 +195,14 @@ def _parse_string(spec: str) -> AcceptanceCriterion:
             check_type="file_exists",
             params={"path": rest},
             visibility=visibility,
+            critical=critical,
         )
     return AcceptanceCriterion(
         description=f"pytest passes: {rest}",
         check_type="pytest_run",
         params={"path": rest},
         visibility=visibility,
+        critical=critical,
     )
 
 
@@ -186,6 +248,8 @@ def _parse_dict(spec: Mapping[str, Any]) -> AcceptanceCriterion:
         kwargs["visibility"] = spec["visibility"]
     if spec.get("id") is not None:
         kwargs["id"] = spec["id"]
+    if spec.get("critical") is not None:
+        kwargs["critical"] = spec["critical"]
     try:
         return AcceptanceCriterion(**kwargs)
     except (TypeError, ValueError) as exc:
@@ -221,6 +285,27 @@ def parse_checks(checks: Any) -> list[AcceptanceCriterion]:
             criteria.append(_parse_string(spec))
         else:
             raise _fail(spec, f"unsupported check spec type {type(spec).__name__}")
+    # Structured specs are validated before dispatch: an illegal
+    # spec (bad params, vacuous check, escaping path) is refused
+    # here, not after a worker run. Hidden specs are counted
+    # only in the refusal.
+    public_problems: list[str] = []
+    hidden_problems = 0
+    for criterion in criteria:
+        problem = validate_criterion_spec(criterion)
+        if problem is None:
+            continue
+        if criterion.is_hidden:
+            hidden_problems += 1
+        else:
+            public_problems.append(problem)
+    if public_problems or hidden_problems:
+        parts = public_problems
+        if hidden_problems:
+            parts = [*parts, f"{hidden_problems} hidden check spec(s) invalid"]
+        raise CheckSpecError(
+            "invalid check spec(s), refusing to dispatch: " + "; ".join(parts)
+        )
     return criteria
 
 
@@ -240,6 +325,8 @@ def supervise(
     scope: str | None = None,
     constraints: list[str] | None = None,
     max_rework_rounds: int | None = None,
+    auto_rework: bool = True,
+    workspace_root: Any = None,
 ) -> SuperviseResult:
     """Run one goal through the closed loop and report acceptance.
 
@@ -266,6 +353,13 @@ def supervise(
         title/background/scope/constraints: Ticket contract
             fields; defaults are the coordinator planner's.
         max_rework_rounds: Rework cap for a coordinator built here.
+        auto_rework: Retry a rejected delivery with the previous
+            verification's public feedback in the prompt, up to
+            the coordinator's rework cap (default ``True``).
+            ``False`` runs a single round. A custom coordinator
+            whose ``run_goal`` does not accept ``auto_rework``
+            raises rather than silently skipping rework; pass
+            ``auto_rework=False`` for such a coordinator.
 
     Returns:
         :class:`SuperviseResult` with the ``TicketOutcome`` and
@@ -276,6 +370,8 @@ def supervise(
     """
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("supervise goal must be a non-empty string")
+    if not isinstance(auto_rework, bool):
+        raise ValueError("supervise auto_rework must be a bool")
     criteria = parse_checks(checks)
 
     chosen = [
@@ -294,12 +390,15 @@ def supervise(
             "invent a model or worker"
         )
     if coordinator is not None and (
-        verifier is not None or event_log is not None or max_rework_rounds is not None
+        verifier is not None
+        or event_log is not None
+        or max_rework_rounds is not None
+        or workspace_root is not None
     ):
         raise ValueError(
-            "verifier/event_log/max_rework_rounds configure a coordinator "
-            "built by supervise; with coordinator= they belong to that "
-            "coordinator and must not be passed here"
+            "verifier/event_log/max_rework_rounds/workspace_root configure "
+            "a coordinator built by supervise; with coordinator= they "
+            "belong to that coordinator and must not be passed here"
         )
     if tools is not None and llm is None:
         raise ValueError("tools= only applies when building a worker from llm=")
@@ -313,6 +412,14 @@ def supervise(
         }
         if verifier is not None:
             coordinator_kwargs["verifier"] = verifier
+        elif workspace_root is not None:
+            from mikewall.core.verifier import RuleBasedVerifier
+
+            coordinator_kwargs["verifier"] = RuleBasedVerifier(
+                workspace_root=workspace_root
+            )
+        if workspace_root is not None:
+            coordinator_kwargs["workspace_root"] = workspace_root
         if max_rework_rounds is not None:
             coordinator_kwargs["max_rework_rounds"] = max_rework_rounds
         coordinator = SimpleCoordinator(**coordinator_kwargs)
@@ -330,8 +437,31 @@ def supervise(
 
     run_goal = getattr(coordinator, "run_goal", None)
     if callable(run_goal):
-        outcome = run_goal(goal, criteria, **plan_kwargs)
+        try:
+            parameters = inspect.signature(run_goal).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_auto_rework = "auto_rework" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        if accepts_auto_rework:
+            outcome = run_goal(goal, criteria, auto_rework=auto_rework, **plan_kwargs)
+        elif auto_rework:
+            raise TypeError(
+                "coordinator.run_goal does not accept auto_rework; "
+                "pass auto_rework=False to supervise for a single-round "
+                "custom coordinator, or use SimpleCoordinator"
+            )
+        else:
+            outcome = run_goal(goal, criteria, **plan_kwargs)
     else:
+        if auto_rework:
+            raise TypeError(
+                "coordinator provides only run_ticket, which is a "
+                "single-round primitive; pass auto_rework=False to "
+                "supervise, or use a coordinator with run_goal"
+            )
         run_ticket = getattr(coordinator, "run_ticket", None)
         if not callable(run_ticket):
             raise TypeError(

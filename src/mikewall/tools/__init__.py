@@ -1,9 +1,11 @@
 """Tools a worker can be given.
 
-M1 ships the protocol, the registry (the worker's capability
-boundary), and one safe built-in: the calculator. Web search, file
-access, sandboxed code execution, and HTTP land in M2, each with a
-permission tier enforced by the approval gate.
+Currently shipped: the protocol, the registry (the worker's
+capability boundary), and one safe built-in: the calculator. No
+web-search, file-access, sandboxed-code-execution, or HTTP tool is
+built in; callers supply their own tools, each with a permission
+tier enforced by the approval gate when wired through
+``GatedToolRegistry``.
 """
 
 from mikewall.tools.base import BaseTool, Tool, ToolError, ToolRegistry

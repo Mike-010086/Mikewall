@@ -4,6 +4,9 @@ A budget is declared on the ticket before dispatch (steps / tokens /
 seconds). Crossing it moves the ticket to the terminal
 ``BUDGET_EXCEEDED`` state: the delivery is not verified and never
 released as done, however good the partial output looks.
+Note the boundary: usage is known only after a call returns, so
+stopping after crossing the limit is not a cap on what the
+crossing call cost.
 
 This demo runs the same goal twice with a scripted MockLLM:
 
@@ -26,14 +29,18 @@ from mikewall.tools import CalculatorTool, ToolRegistry
 
 
 def run_once(usage: Usage, budget: Budget) -> bool:
-    llm = MockLLM([LLMResponse(content="计算结果是 411。", usage=usage)])
+    llm = MockLLM([LLMResponse(content="411", usage=usage)])
     coordinator = SimpleCoordinator(
         worker=Worker(llm=llm, tools=ToolRegistry([CalculatorTool()]))
     )
     outcome = coordinator.run_goal(
-        goal="计算 17 * 24 + 3，并给出最终数值。",
+        goal="计算 17 * 24 + 3，只给出最终数值。",
         acceptance_criteria=[
-            AcceptanceCriterion(description="最终答复包含正确结果 411", contains="411")
+            AcceptanceCriterion(
+                description="最终答复恰好是正确结果 411",
+                check_type="exact_answer",
+                params={"expected": 411},
+            )
         ],
         title="预算示例",
         scope="只允许使用计算器工具。",

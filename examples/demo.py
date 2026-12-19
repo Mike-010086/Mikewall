@@ -4,7 +4,7 @@ Run:
     pip install -e . && python examples/demo.py
 
 Uses the deterministic DemoLLM from quickstart.py (no API key). The
-checks are explicit specs ("contains:411") — supervise() refuses
+checks are explicit specs ("exact_answer:411") — supervise() refuses
 natural-language checks it cannot convert reliably instead of
 guessing. Swap DemoLLM for OpenAICompatibleClient to run the same
 ticket against a real model.
@@ -25,8 +25,8 @@ from mikewall.tools import CalculatorTool, ToolRegistry  # noqa: E402
 
 def main() -> int:
     result = supervise(
-        "计算 17 * 24 + 3，并给出最终数值。",
-        ["contains:411"],
+        "计算 17 * 24 + 3，只给出最终数值（不要解释）。",
+        ["exact_answer:411"],
         llm=DemoLLM(),
         tools=ToolRegistry([CalculatorTool()]),
         budget=Budget(max_steps=10),

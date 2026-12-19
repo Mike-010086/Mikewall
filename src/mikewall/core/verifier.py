@@ -13,15 +13,20 @@ and is isolated out of the verdict. Unverifiable counts as not
 passed — fail closed — but stays distinguishable from failure,
 because "the checklist is broken" and "the work is wrong" need
 different responses. Quarantined counts as neither pass nor
-fail: the ticket is judged on its remaining criteria, but if
-*every* criterion is quarantined there is no evidence left and
-the report does not pass — no evidence, no release. A
-quarantined *hidden* criterion also blocks release: otherwise a
-worker could toggle a hidden command check (state file, timing)
-to manufacture flakiness and quarantine the hidden checklist
-out of its own verdict. It must return a deterministic pass on
-a rework round (or be dropped/revised by a human adjudicator)
-before the ticket can be done.
+fail, and release then depends on criticality: a quarantined
+*critical* criterion (the default, public or hidden) blocks
+release — otherwise a worker could toggle a command check
+(state file, timing) to manufacture flakiness and quarantine
+the checklist out of its own verdict; it must return a
+deterministic pass on a rework round (or be dropped/revised by
+a human adjudicator) before the ticket can be done. Only
+explicitly non-critical quarantined criteria may still release,
+and then only as a *conditional* pass
+(``VerificationReport.outcome == "conditional_pass"``, ticket
+status ``CONDITIONAL_PASS``), never as ``DONE`` and never
+reported as all criteria passed. If *every* criterion is
+quarantined there is no evidence left and the report does not
+pass in any form — no evidence, no release.
 
 Verification is not free: every check execution — the first run
 of each criterion and every flaky-detection rerun — costs one
@@ -163,22 +168,53 @@ class VerificationReport:
         return [v for v in self.verdicts if v.quarantined]
 
     @property
-    def passed(self) -> bool:
-        """All decidable criteria pass, with evidence, within budget.
+    def outcome(self) -> str:
+        """``"pass"`` | ``"conditional_pass"`` | ``"fail"``.
 
-        Fail-closed boundaries: no verdicts, or every criterion
-        quarantined, means no evidence — never a pass. A tripped
-        rerun budget also never passes. A quarantined hidden
-        criterion blocks release (see module docstring): flaky
-        isolation must not be a worker-manufacturable bypass of
-        the hidden checklist.
+        ``pass`` means every criterion was checked and passed.
+        ``conditional_pass`` means every decidable criterion
+        passed but at least one explicitly non-critical criterion
+        was quarantined unverified — releasable, but not "all
+        criteria passed". Everything else is ``fail``:
+        a tripped budget, no verdicts, every criterion
+        quarantined (no evidence), any decidable non-pass, or a
+        quarantined critical criterion (the default; flaky
+        isolation must not be a worker-manufacturable bypass).
         """
         if self.budget_exceeded_reason is not None:
-            return False
-        if any(v.quarantined and v.criterion.is_hidden for v in self.verdicts):
-            return False
+            return "fail"
         decidable = self.decidable
-        return bool(decidable) and all(v.status is CheckStatus.PASS for v in decidable)
+        if not decidable:
+            return "fail"
+        if any(v.status is not CheckStatus.PASS for v in decidable):
+            return "fail"
+        if any(v.quarantined and v.criterion.critical for v in self.verdicts):
+            return "fail"
+        if self.quarantined:
+            return "conditional_pass"
+        return "pass"
+
+    @property
+    def full_pass(self) -> bool:
+        """Every criterion checked and passed; nothing quarantined."""
+        return self.outcome == "pass"
+
+    @property
+    def conditional_pass(self) -> bool:
+        """Releasable with non-critical criteria quarantined unverified."""
+        return self.outcome == "conditional_pass"
+
+    @property
+    def passed(self) -> bool:
+        """Releasable: a full pass or a conditional pass.
+
+        Kept as the release gate for existing callers; use
+        :attr:`outcome` / :attr:`full_pass` /
+        :attr:`conditional_pass` whenever the distinction matters
+        (reporting must never call a conditional pass "all
+        criteria passed").
+        """
+        return self.outcome != "fail"
 
     @property
     def hidden_not_passed(self) -> int:
@@ -234,6 +270,19 @@ class VerificationReport:
             lines.append(f"[{mark}] {verdict.criterion.description} — {verdict.evidence}")
         if self.hidden_not_passed:
             lines.append(f"[HIDDEN] hidden checks not passed: {self.hidden_not_passed}")
+        if self.conditional_pass:
+            lines.append(
+                "[CONDITIONAL_PASS] released with quarantined non-critical "
+                "criteria unverified; not all criteria passed"
+            )
+        elif any(
+            v.quarantined and v.criterion.critical and not v.criterion.is_hidden
+            for v in self.verdicts
+        ):
+            lines.append(
+                "[BLOCKED] quarantined critical criteria block release; "
+                "they must pass deterministically on rework"
+            )
         if self.verdicts and not self.decidable:
             lines.append(
                 "[QUARANTINED] every criterion was quarantined as unstable; "
@@ -254,8 +303,9 @@ class VerificationReport:
         lines = []
         for verdict in self.verdicts:
             visibility = "hidden" if verdict.criterion.is_hidden else "public"
+            criticality = "critical" if verdict.criterion.critical else "non-critical"
             lines.append(
-                f"[{verdict.status.value.upper()}] ({visibility}) "
+                f"[{verdict.status.value.upper()}] ({visibility}, {criticality}) "
                 f"check {verdict.check_id} "
                 f"evidence sha256:{verdict.evidence_hash} salt:{verdict.salt or '-'} — "
                 f"{verdict.criterion.description}: {verdict.evidence}"

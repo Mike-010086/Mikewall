@@ -248,8 +248,8 @@ def test_m9_negative_rerun_count_refused() -> None:
 
 
 def test_m9_same_id_visibility_swap_does_not_unseal() -> None:
-    # Verifier returns the hidden criterion relabelled public;
-    # the coordinator judges by the checklist's own objects.
+    # Verifier returns the hidden criterion relabelled public:
+    # same id, different rule — refused outright, not relabelled.
     swapped = AcceptanceCriterion(
         description="criterion hid1", contains="hello", id="hid1",
         visibility=Visibility.PUBLIC,
@@ -262,10 +262,8 @@ def test_m9_same_id_visibility_swap_does_not_unseal() -> None:
         check_executions=2,
     )
     coord, ticket = _run_with_report(report, [crit("pub1"), crit("hid1", hidden=True)])
-    outcome = coord.run_ticket(ticket)
-    # Quarantined hidden blocks release even though the verifier
-    # claimed it was public.
-    assert not outcome.passed
+    with pytest.raises(VerificationContractError):
+        coord.run_ticket(ticket)
     assert ticket.status is TicketStatus.REJECTED
 
 

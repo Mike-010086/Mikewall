@@ -70,7 +70,7 @@ def render_ticket_prompt(ticket: Ticket) -> str:
         or "  (no public criteria listed)"
     )
     constraints = "\n".join(f"  - {item}" for item in ticket.constraints) or "  (none)"
-    return (
+    prompt = (
         f"# Ticket: {ticket.title}\n\n"
         f"## Background\n{ticket.background}\n\n"
         f"## Scope\n{ticket.scope}\n\n"
@@ -78,6 +78,20 @@ def render_ticket_prompt(ticket: Ticket) -> str:
         f"## Acceptance criteria\n{criteria}\n\n"
         f"## Constraints\n{constraints}\n"
     )
+    feedback = getattr(ticket, "rework_feedback", None)
+    if isinstance(feedback, str) and feedback.strip():
+        # Rework round: the previous verification's worker-facing
+        # feedback (public per-item evidence + hidden not-passed
+        # count only, composed by the coordinator). The retry
+        # prompt therefore differs from the first attempt and
+        # tells the worker what to fix, without unsealing hidden
+        # criteria.
+        prompt += (
+            "\n## Rework feedback from previous verification\n"
+            f"{feedback}\n"
+            "Fix the failing items above and resubmit the complete result.\n"
+        )
+    return prompt
 
 
 @dataclass
@@ -96,9 +110,11 @@ class WorkerRun:
     trace: list[StepRecord] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     budget_status: BudgetStatus | None = None
-    # True when a provider reported invalid (negative/non-int)
-    # token counts that were clamped to 0: ``usage`` is then a
-    # lower bound, mirroring BudgetUsage.metering_estimated.
+    # True when part of the token consumption is unknown: a
+    # provider reported no usage, partial usage, or invalid
+    # (negative/non-int) counts clamped to 0. ``usage`` is then a
+    # lower bound (``usage.known`` is False), mirroring
+    # BudgetUsage.metering_estimated.
     metering_estimated: bool = False
 
 
@@ -122,13 +138,16 @@ def _normalized_usage(response: LLMResponse) -> tuple[int, int, bool]:
     counts is broken: each invalid dimension counts as 0 (the step
     charge still bounds the loop) and flags the metering as
     estimated, rather than crashing the run or letting a negative
-    total reach ``WorkerRun.usage`` / budget reports.
+    total reach ``WorkerRun.usage`` / budget reports. A response
+    with no usage object, or with ``usage.known`` not exactly
+    ``True`` (provider did not report usage), is likewise
+    estimated: its counts are a lower bound, not a measured zero.
     """
     usage = getattr(response, "usage", None)
     counts: list[int] = []
-    estimated = False
+    estimated = getattr(usage, "known", None) is not True
     for name in ("prompt_tokens", "completion_tokens"):
-        value = getattr(usage, name, 0)
+        value = getattr(usage, name, None)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             counts.append(value)
         else:
@@ -201,7 +220,7 @@ class Worker:
             return WorkerRun(
                 result=result,
                 trace=trace,
-                usage=Usage(prompt_tokens, completion_tokens),
+                usage=Usage(prompt_tokens, completion_tokens, known=not metering_estimated),
                 budget_status=status,
                 metering_estimated=metering_estimated,
             )
@@ -243,7 +262,7 @@ class Worker:
                 return WorkerRun(
                     result=result,
                     trace=trace,
-                    usage=Usage(prompt_tokens, completion_tokens),
+                    usage=Usage(prompt_tokens, completion_tokens, known=not metering_estimated),
                     budget_status=meter.status() if meter is not None else None,
                     metering_estimated=metering_estimated,
                 )
@@ -279,7 +298,7 @@ class Worker:
                 return WorkerRun(
                     result=result,
                     trace=trace,
-                    usage=Usage(prompt_tokens, completion_tokens),
+                    usage=Usage(prompt_tokens, completion_tokens, known=not metering_estimated),
                     budget_status=meter.status() if meter is not None else None,
                     metering_estimated=metering_estimated,
                 )
@@ -341,7 +360,7 @@ class Worker:
         return WorkerRun(
             result=result,
             trace=trace,
-            usage=Usage(prompt_tokens, completion_tokens),
+            usage=Usage(prompt_tokens, completion_tokens, known=not metering_estimated),
             budget_status=meter.status() if meter is not None else None,
             metering_estimated=metering_estimated,
         )

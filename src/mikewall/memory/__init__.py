@@ -1,9 +1,7 @@
-"""Episodic memory (M3).
+"""Episodic memory — placeholder, not implemented.
 
-Planned design: every finished ticket (contract, trace, verdict) is
-stored as an episode. Before planning, the coordinator retrieves
-similar past episodes so proven decompositions and known failure
-modes inform new tickets instead of being relearned. Storage starts
-as SQLite with keyword retrieval; embeddings plug in behind the same
-interface.
+Planned design (not yet built): every finished ticket (contract,
+trace, verdict) would be stored as an episode, and similar past
+episodes retrieved before planning. The coordinator currently does
+not read or write any memory.
 """

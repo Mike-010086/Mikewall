@@ -37,6 +37,7 @@ def test_goal_is_rejected_when_verification_fails() -> None:
     outcome = coordinator.run_goal(
         goal="计算 17 * 24 + 3",
         acceptance_criteria=[AcceptanceCriterion("包含 411", contains="411")],
+        auto_rework=False,
     )
     assert not outcome.passed
     assert outcome.ticket.status is TicketStatus.REJECTED

@@ -50,6 +50,13 @@ class TicketStatus(StrEnum):
     state: it is never verified or released as done (see
     :mod:`mikewall.core.budget`). Terminal states cannot be
     appealed.
+
+    ``CONDITIONAL_PASS`` is a distinct terminal state, not ``DONE``:
+    every decidable criterion passed, but at least one explicitly
+    non-critical criterion was quarantined as flaky and therefore
+    was *not* verified. It must never be reported as "all criteria
+    passed". A quarantined critical criterion (the default) blocks
+    release entirely and the ticket is ``REJECTED`` for rework.
     """
 
     DRAFT = "draft"
@@ -59,6 +66,7 @@ class TicketStatus(StrEnum):
     SUBMITTED = "submitted"
     VERIFYING = "verifying"
     DONE = "done"
+    CONDITIONAL_PASS = "conditional_pass"
     REJECTED = "rejected"
     APPEALED = "appealed"
     BUDGET_EXCEEDED = "budget_exceeded"
@@ -84,6 +92,7 @@ _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
     TicketStatus.VERIFYING: frozenset(
         {
             TicketStatus.DONE,
+            TicketStatus.CONDITIONAL_PASS,
             TicketStatus.REJECTED,
             TicketStatus.BUDGET_EXCEEDED,
             TicketStatus.CANCELLED,
@@ -100,6 +109,7 @@ _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
     TicketStatus.APPEALED: frozenset(
         {
             TicketStatus.DONE,
+            TicketStatus.CONDITIONAL_PASS,
             TicketStatus.READY,
             TicketStatus.REJECTED,
             TicketStatus.BUDGET_EXCEEDED,
@@ -107,6 +117,7 @@ _ALLOWED_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
         }
     ),
     TicketStatus.DONE: frozenset(),
+    TicketStatus.CONDITIONAL_PASS: frozenset(),
     TicketStatus.BUDGET_EXCEEDED: frozenset(),
     TicketStatus.CANCELLED: frozenset(),
 }
@@ -148,11 +159,17 @@ class AcceptanceCriterion:
     A criterion carries at most one machine check:
 
     - ``contains`` (legacy form): the worker's final output must
-      contain this substring.
+      contain this substring. This is a weak check, kept for
+      compatibility: it is fooled by negation ("not 411 but 412"
+      contains "411") and by substrings ("4110" contains "411").
+      Prefer a structured check — ``exact_answer`` for a final
+      numeric/text answer, ``numeric_assert`` for a number in a
+      file — whenever the expected result is known exactly.
     - ``check_type`` + ``params``: a structured executable check
-      run by :mod:`mikewall.core.checks` (``file_exists``,
-      ``file_hash``, ``json_schema``, ``numeric_assert``,
-      ``csv_assert``, ``command_exit``, ``pytest_run``).
+      run by :mod:`mikewall.core.checks` (``exact_answer``,
+      ``file_exists``, ``file_hash``, ``json_schema``,
+      ``numeric_assert``, ``csv_assert``, ``command_exit``,
+      ``pytest_run``).
 
     Criteria without a machine check are still recorded, but the
     rule-based verifier fails closed on them — an unchecked
@@ -164,6 +181,17 @@ class AcceptanceCriterion:
     ``id`` is the stable handle evidence and appeals refer to; it is
     generated when not supplied. ``visibility`` decides whether the
     worker may see this criterion at all.
+
+    ``critical`` (default ``True``) decides what a flaky
+    quarantine means: a quarantined critical criterion blocks
+    release (the ticket is rejected for rework, never ``DONE``),
+    while a quarantined explicitly non-critical criterion lets
+    the ticket close as ``CONDITIONAL_PASS`` — released, but
+    explicitly not "all criteria passed". The default is
+    critical because an acceptance item the author did not
+    explicitly waive must not be silently waived by flakiness.
+    Criticality never waives a ``FAIL`` or ``UNVERIFIABLE``
+    verdict; it only governs quarantine.
     """
 
     description: str
@@ -172,6 +200,7 @@ class AcceptanceCriterion:
     params: Mapping[str, Any] | None = None
     visibility: Visibility = Visibility.PUBLIC
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    critical: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.description, str) or not self.description.strip():
@@ -208,10 +237,35 @@ class AcceptanceCriterion:
             ) from exc
         if not isinstance(self.id, str) or not self.id.strip():
             raise ValueError("acceptance criterion id must be a non-empty string")
+        if not isinstance(self.critical, bool):
+            raise ValueError("acceptance criterion critical must be a bool")
 
     @property
     def is_hidden(self) -> bool:
         return self.visibility is Visibility.HIDDEN
+
+    def same_rule(self, other: object) -> bool:
+        """Whether ``other`` is the same acceptance rule, not just id.
+
+        Identity (``id``) plus every rule-bearing field:
+        description, ``contains``, ``check_type``, ``params``
+        (deep equality), visibility, and criticality. A verdict
+        carrying the right id but a swapped rule — different
+        expectation, demoted visibility, waived criticality — is
+        not a verdict on this criterion and must be refused, not
+        relabelled.
+        """
+        if not isinstance(other, AcceptanceCriterion):
+            return False
+        return (
+            self.id == other.id
+            and self.description == other.description
+            and self.contains == other.contains
+            and self.check_type == other.check_type
+            and dict(self.params or {}) == dict(other.params or {})
+            and Visibility(self.visibility) is Visibility(other.visibility)
+            and bool(self.critical) is bool(other.critical)
+        )
 
     def public_dict(self) -> dict[str, Any]:
         """Serialize for worker-facing views.
@@ -228,6 +282,7 @@ class AcceptanceCriterion:
             "check_type": self.check_type,
             "params": copy.deepcopy(dict(self.params)) if self.params is not None else None,
             "visibility": Visibility.PUBLIC.value,
+            "critical": self.critical,
         }
 
 
@@ -286,6 +341,13 @@ class Ticket:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: TicketStatus = TicketStatus.DRAFT
     result: TicketResult | None = None
+    # Worker-facing feedback from the previous verification round,
+    # set by the coordinator before an automatic rework dispatch.
+    # It is composed only from public per-item evidence plus the
+    # hidden not-passed count (VerificationReport.worker_feedback),
+    # so rendering it into the next prompt cannot leak hidden
+    # expectations. ``None`` on the first run.
+    rework_feedback: str | None = None
     history: list[StatusChange] = field(default_factory=list)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -367,6 +429,8 @@ class Ticket:
                 f"{MIN_CHECKLIST_SALT_LENGTH} characters; an empty or short "
                 "salt leaves the checklist freeze hash attackable"
             )
+        if self.rework_feedback is not None and not isinstance(self.rework_feedback, str):
+            raise TypeError("ticket rework_feedback must be a string or None")
         if self.budget is not None and not isinstance(self.budget, Budget):
             raise TypeError("ticket budget must be a Budget or None")
         if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
@@ -465,4 +529,5 @@ class Ticket:
             ),
             "version": self.version,
             "status": TicketStatus(self.status).value,
+            "rework_feedback": self.rework_feedback,
         }

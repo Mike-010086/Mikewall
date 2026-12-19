@@ -103,7 +103,10 @@ def dispute_for(
 def rejected_ticket(
     coordinator: SimpleCoordinator, criteria: list[AcceptanceCriterion], **plan: object
 ) -> Ticket:
-    outcome = coordinator.run_goal(goal="do the thing", acceptance_criteria=criteria, **plan)  # type: ignore[arg-type]
+    outcome = coordinator.run_goal(
+        goal="do the thing", acceptance_criteria=criteria,
+        auto_rework=False, **plan,  # type: ignore[arg-type]
+    )
     assert outcome.ticket.status is TicketStatus.REJECTED, outcome.report.summary()
     return outcome.ticket
 
@@ -386,7 +389,10 @@ def test_rejected_appeal_returns_to_rejected_and_duplicate_refused(
 def test_quarantine_outcome_judges_on_remaining_criteria(tmp_path: Path) -> None:
     coordinator, log = make_coordinator(tmp_path)
     flaky = AcceptanceCriterion(
-        "alternating", check_type="command_exit", params={"command": py(ALTERNATING)}
+        "alternating",
+        check_type="command_exit",
+        params={"command": py(ALTERNATING)},
+        critical=False,
     )
     ok = AcceptanceCriterion("contains 411", contains="411")
     # Alternating check: first run exits 0 (pass)... force rejection via
@@ -407,8 +413,8 @@ def test_quarantine_outcome_judges_on_remaining_criteria(tmp_path: Path) -> None
     )
     report = coordinator.resolve_appeal(ticket, dispute)
     assert dispute.status is DisputeStatus.QUARANTINED
-    assert report is not None and report.passed
-    assert ticket.status is TicketStatus.DONE
+    assert report is not None and report.conditional_pass
+    assert ticket.status is TicketStatus.CONDITIONAL_PASS
     assert [v.check_id for v in report.quarantined] == [flaky.id]
     assert coordinator.appeal_stats(ticket.id)["false_rejections"]["flaky"] == 1
     state = replay(log.events(), ticket.id)
@@ -481,12 +487,15 @@ def test_adjudicator_resolves_what_machine_cannot(tmp_path: Path) -> None:
 def test_flaky_criterion_quarantined_ticket_judged_on_rest(tmp_path: Path) -> None:
     coordinator, log = make_coordinator(tmp_path)
     flaky = AcceptanceCriterion(
-        "flaky once", check_type="command_exit", params={"command": py(FLAKY_ONCE)}
+        "flaky once",
+        check_type="command_exit",
+        params={"command": py(FLAKY_ONCE)},
+        critical=False,
     )
     ok = AcceptanceCriterion("contains 411", contains="411")
     outcome = coordinator.run_goal(goal="g", acceptance_criteria=[flaky, ok])
-    assert outcome.passed
-    assert outcome.ticket.status is TicketStatus.DONE
+    assert outcome.conditional_pass
+    assert outcome.ticket.status is TicketStatus.CONDITIONAL_PASS
     assert [v.check_id for v in outcome.report.quarantined] == [flaky.id]
     assert outcome.report.rerun_count == 1
     quarantined_events = [
@@ -501,7 +510,7 @@ def test_all_criteria_quarantined_never_done(tmp_path: Path) -> None:
     flaky = AcceptanceCriterion(
         "flaky once", check_type="command_exit", params={"command": py(FLAKY_ONCE)}
     )
-    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[flaky])
+    outcome = coordinator.run_goal(goal="g", acceptance_criteria=[flaky], auto_rework=False)
     assert not outcome.passed
     assert outcome.ticket.status is TicketStatus.REJECTED
     assert "no decidable evidence" in outcome.report.summary()
@@ -551,13 +560,16 @@ def test_verification_rerun_charged_to_step_budget(tmp_path: Path) -> None:
     coordinator2, _ = make_coordinator(tmp_path)
     (tmp_path / "ran-once").unlink()
     flaky2 = AcceptanceCriterion(
-        "flaky once", check_type="command_exit", params={"command": py(FLAKY_ONCE)}
+        "flaky once",
+        check_type="command_exit",
+        params={"command": py(FLAKY_ONCE)},
+        critical=False,
     )
     ok2 = AcceptanceCriterion("contains 411", contains="411")
     outcome2 = coordinator2.run_goal(
         goal="g", acceptance_criteria=[flaky2, ok2], budget=Budget(max_steps=4)
     )
-    assert outcome2.ticket.status is TicketStatus.DONE
+    assert outcome2.ticket.status is TicketStatus.CONDITIONAL_PASS
 
 
 def test_appeal_reruns_charged_to_step_budget(tmp_path: Path) -> None:

@@ -210,6 +210,11 @@ def checklist_hash(ticket: Ticket) -> str:
             "check_type": criterion.check_type,
             "params": dict(criterion.params) if criterion.params is not None else None,
             "visibility": criterion.visibility.value,
+            # Criticality is part of the frozen contract: flipping
+            # it after freeze would change what a quarantine means.
+            # (Hashes computed before this field existed will not
+            # match and fail closed; re-plan such tickets.)
+            "critical": bool(getattr(criterion, "critical", True)),
         }
         for criterion in ticket.acceptance_criteria
     ]
@@ -608,6 +613,9 @@ class ReplayState:
     version: int | None = None
     checklist_hash: str | None = None
     verdict_passed: bool | None = None
+    # "pass" | "conditional_pass" | "fail" from the latest verdict
+    # event (None for logs written before outcomes were recorded).
+    verdict_outcome: str | None = None
     hidden_not_passed: int | None = None
     budget_exceeded_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
@@ -672,6 +680,8 @@ def replay(events: list[TicketEvent], ticket_id: str) -> ReplayState:
                 ) from exc
         elif event.type is EventType.VERDICT_RECORDED:
             state.verdict_passed = payload.get("passed")
+            outcome = payload.get("outcome")
+            state.verdict_outcome = outcome if isinstance(outcome, str) else None
             state.hidden_not_passed = payload.get("hidden_not_passed")
         elif event.type is EventType.BUDGET_EXCEEDED:
             state.budget_exceeded_reason = payload.get("reason")

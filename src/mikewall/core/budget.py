@@ -13,7 +13,19 @@ counted at LLM-call boundaries, and elapsed time is checked at the
 same points, so a single long-running tool call or model response
 can overshoot the wall-clock limit before the breaker sees it.
 The budget bounds *accounted* consumption; it is not a hard
-real-time kill switch for arbitrary worker code.
+real-time kill switch for arbitrary worker code. In particular
+**stopping after a limit is crossed is not a cost cap**: a call's
+token usage is known only once it returns, so the call that
+trips ``max_tokens`` has already been billed in full, however far
+past the limit it went. And when a provider does not report
+usage at all, the unreported part is charged as zero with
+``metering_estimated`` set (a lower bound, see
+:class:`mikewall.core.llm.Usage`) — a token budget cannot trip
+on consumption nobody reported, though step/time limits still
+bound the number and duration of calls. Bounding actual spend
+needs provider-side quotas/request caps in addition to this
+accounting; reports must present estimated totals as "at least
+this much", never as the bill.
 
 Elapsed-time semantics differ by meter and must not be conflated
 when comparing configurations: :class:`BudgetMeter` reports

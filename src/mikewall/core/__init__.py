@@ -29,7 +29,12 @@ from mikewall.core.budget import (
     BudgetStatus,
     BudgetUsage,
 )
-from mikewall.core.checks import CheckResult, CheckStatus, run_check
+from mikewall.core.checks import (
+    CheckResult,
+    CheckStatus,
+    run_check,
+    validate_criterion_spec,
+)
 from mikewall.core.coordinator import Coordinator, SimpleCoordinator, TicketOutcome
 from mikewall.core.events import (
     EventLog,
@@ -48,6 +53,22 @@ from mikewall.core.llm import (
     OpenAICompatibleClient,
     ToolCall,
     Usage,
+)
+from mikewall.core.report import (
+    AcceptanceReport,
+    acceptance_report,
+    acceptance_report_from_events,
+    build_acceptance_report,
+    build_report_from_events,
+    load_acceptance_report,
+    render_acceptance_report,
+    save_acceptance_report,
+)
+from mikewall.core.snapshot import (
+    WorkspaceDiff,
+    WorkspaceSnapshot,
+    diff_snapshots,
+    snapshot_workspace,
 )
 from mikewall.core.staging import (
     DEFAULT_EXCLUDE_PATTERNS,
@@ -155,4 +176,17 @@ __all__ = [
     "promote",
     "stage_workspace",
     "verify_manifest",
+    "validate_criterion_spec",
+    "AcceptanceReport",
+    "acceptance_report",
+    "acceptance_report_from_events",
+    "build_acceptance_report",
+    "build_report_from_events",
+    "load_acceptance_report",
+    "render_acceptance_report",
+    "save_acceptance_report",
+    "WorkspaceDiff",
+    "WorkspaceSnapshot",
+    "diff_snapshots",
+    "snapshot_workspace",
 ]
